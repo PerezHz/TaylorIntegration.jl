@@ -19,6 +19,7 @@ import Base: convert, flipsign, iszero, join, reverse, zero
 import JLD2: readas, writeas
 
 include("parse_eqs.jl")
+include("integrator/output.jl")
 include("integrator/cache.jl")
 include("integrator/jetcoeffs.jl")
 include("integrator/stepsize.jl")

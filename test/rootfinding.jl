@@ -177,6 +177,13 @@ import Logging: Warn
     @test norm(gvSr[:]) < eps()
     @test norm(tvS - tvSr, Inf) < 5E-15
 
+    # Five events with only the initial and final times requested.
+    endpoints = taylorinteg(pendulum!, g, x0, [t0, 3Tend], _order, _abstol;
+                            maxsteps = 1000, reltol = _reltol)
+    @test endpoints.tevents == tvSr
+    @test endpoints.xevents == xvSr
+    @test endpoints.gresids == gvSr
+
     #testing 0-th order root-finding + TaylorN jet transport
     solN = (@test_logs min_level = Logging.Warn taylorinteg(
         pendulum!,

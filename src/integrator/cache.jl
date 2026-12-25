@@ -31,11 +31,12 @@ end
 
 # VectorCache
 
-struct VectorCache{TV,XV,PSOL,XAUX,T,X,DX,RV,PARSE_EQS} <: AbstractVectorCache
+struct VectorCache{TV,XV,PSOL,XAUX,X0,T,X,DX,RV,PARSE_EQS} <: AbstractVectorCache
     tv::TV
     xv::XV
     psol::PSOL
     xaux::XAUX
+    x0::X0
     t::T
     x::X
     dx::DX
@@ -269,35 +270,15 @@ end
 
 # init_cache
 
-function init_cache(
-    dense::Val{D},
-    t0::T,
-    x0::U,
-    maxsteps::Int,
-    order::Int,
-    f,
-    params = nothing;
-    parse_eqs::Bool = true,
-) where {D,U,T}
-    # Initialize the Taylor1 expansions
-    t, x = init_expansions(t0, x0, order)
-    # Determine if specialized jetcoeffs! method exists
-    parse_eqs, rv = _determine_parsing!(parse_eqs, f, t, x, params)
-    # Initialize cache
-    return ScalarCache(
-        Array{T}(undef, maxsteps + 1),
-        Array{U}(undef, maxsteps + 1),
-        init_psol(dense, maxsteps, 1, x),
-        t,
-        x,
-        rv,
-        _parse_eqs_val(parse_eqs),
-    )
-end
+# Accept the original Val arguments at the cache construction boundary.
+init_cache(::Val{D}, t0::Real, args...; kwargs...) where {D} =
+    init_cache(_step_output(D), t0, args...; kwargs...)
+init_cache(::Val{false}, trange::AbstractVector, args...; kwargs...) =
+    init_cache(TimeRangeOutput(trange), args...; kwargs...)
 
 function init_cache(
-    ::Val{false},
-    trange::AbstractVector{T},
+    output::AbstractStepOutput,
+    t0::T,
     x0::U,
     maxsteps::Int,
     order::Int,
@@ -306,7 +287,33 @@ function init_cache(
     parse_eqs::Bool = true,
 ) where {U,T}
     # Initialize the Taylor1 expansions
-    t0 = trange[1]
+    t, x = init_expansions(t0, x0, order)
+    # Determine if specialized jetcoeffs! method exists
+    parse_eqs, rv = _determine_parsing!(parse_eqs, f, t, x, params)
+    # Initialize cache
+    return ScalarCache(
+        Array{T}(undef, maxsteps + 1),
+        Array{U}(undef, maxsteps + 1),
+        init_psol(output, maxsteps, 1, x),
+        t,
+        x,
+        rv,
+        _parse_eqs_val(parse_eqs),
+    )
+end
+
+function init_cache(
+    output::TimeRangeOutput{<:AbstractVector{T}},
+    x0::U,
+    maxsteps::Int,
+    order::Int,
+    f,
+    params = nothing;
+    parse_eqs::Bool = true,
+) where {U,T}
+    # Initialize the Taylor1 expansions
+    trange = output.trange
+    t0 = first(trange)
     t, x = init_expansions(t0, x0, order)
     # Determine if specialized jetcoeffs! method exists
     parse_eqs, rv = _determine_parsing!(parse_eqs, f, t, x, params)
@@ -315,7 +322,7 @@ function init_cache(
     cache = ScalarCache(
         trange,
         Array{U}(undef, nn),
-        init_psol(Val(false), maxsteps, 1, x),
+        init_psol(output, maxsteps, 1, x),
         t,
         x,
         rv,
@@ -326,7 +333,7 @@ function init_cache(
 end
 
 function init_cache(
-    dense::Val{D},
+    output::AbstractStepOutput,
     t0::T,
     q0::Vector{U},
     maxsteps::Int,
@@ -334,7 +341,7 @@ function init_cache(
     f!,
     params = nothing;
     parse_eqs::Bool = true,
-) where {D,U,T}
+) where {U,T}
     # Initialize the vector of Taylor1 expansions
     t, x, dx = init_expansions(t0, q0, order)
     # Determine if specialized jetcoeffs! method exists
@@ -344,8 +351,9 @@ function init_cache(
     return VectorCache(
         Array{T}(undef, maxsteps + 1),
         Array{U}(undef, dof, maxsteps + 1),
-        init_psol(dense, maxsteps, dof, x),
+        init_psol(output, maxsteps, dof, x),
         Array{Taylor1{U}}(undef, dof),
+        similar(q0),
         t,
         x,
         dx,
@@ -355,8 +363,7 @@ function init_cache(
 end
 
 function init_cache(
-    ::Val{false},
-    trange::AbstractVector{T},
+    output::TimeRangeOutput{<:AbstractVector{T}},
     q0::Vector{U},
     maxsteps::Int,
     order::Int,
@@ -365,7 +372,8 @@ function init_cache(
     parse_eqs::Bool = true,
 ) where {U,T}
     # Initialize the vector of Taylor1 expansions
-    t0 = trange[1]
+    trange = output.trange
+    t0 = first(trange)
     t, x, dx = init_expansions(t0, q0, order)
     # Determine if specialized jetcoeffs! method exists
     parse_eqs, rv = _determine_parsing!(parse_eqs, f!, t, x, dx, params)
@@ -382,7 +390,7 @@ function init_cache(
     return VectorTRangeCache(
         trange,
         xv,
-        init_psol(Val(false), maxsteps, dof, x),
+        init_psol(output, maxsteps, dof, x),
         Array{Taylor1{U}}(undef, dof),
         x0,
         zero.(q0),

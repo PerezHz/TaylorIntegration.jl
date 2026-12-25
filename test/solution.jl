@@ -27,29 +27,30 @@ import Logging: Warn
     @test lasttime(sol_big) == BigFloat(0)
 
     ξ = variables!("ξ", numvars = 2, order = 2, nowarn = true)
+    dense = TaylorIntegration.DenseOutput()
     p_scalar = Vector{Taylor1{TaylorN{Float64}}}(undef, 1)
     x_scalar = Taylor1(1.0 + ξ[1], 3)
-    TaylorIntegration.set_psol!(Val(true), p_scalar, 1, x_scalar)
+    TaylorIntegration.set_psol!(dense, p_scalar, 1, x_scalar)
     x_scalar[0][0] = 10.0
     @test p_scalar[1][0][0] == 1.0
-    TaylorIntegration.set_psol!(Val(true), p_scalar, 1, x_scalar)
+    TaylorIntegration.set_psol!(dense, p_scalar, 1, x_scalar)
     @test p_scalar[1] == x_scalar
     stored_scalar = p_scalar[1]
     x_scalar_next = Taylor1(3.0 + ξ[2], 3)
-    TaylorIntegration.set_psol!(Val(true), p_scalar, 1, x_scalar_next)
+    TaylorIntegration.set_psol!(dense, p_scalar, 1, x_scalar_next)
     @test p_scalar[1] == x_scalar_next
     @test p_scalar[1] === stored_scalar
 
     p_vector = Matrix{Taylor1{TaylorN{Float64}}}(undef, 2, 1)
     x_vector = [Taylor1(1.0 + ξ[1], 3), Taylor1(2.0 + ξ[2], 3)]
-    TaylorIntegration.set_psol!(Val(true), p_vector, 1, x_vector)
+    TaylorIntegration.set_psol!(dense, p_vector, 1, x_vector)
     x_vector[1][0][0] = 20.0
     @test p_vector[1, 1][0][0] == 1.0
-    TaylorIntegration.set_psol!(Val(true), p_vector, 1, x_vector)
+    TaylorIntegration.set_psol!(dense, p_vector, 1, x_vector)
     @test p_vector[:, 1] == x_vector
     stored_vector = p_vector[:, 1]
     x_vector_next = [Taylor1(4.0 + ξ[1], 3), Taylor1(5.0 + ξ[2], 3)]
-    TaylorIntegration.set_psol!(Val(true), p_vector, 1, x_vector_next)
+    TaylorIntegration.set_psol!(dense, p_vector, 1, x_vector_next)
     @test p_vector[:, 1] == x_vector_next
     @test all(p_vector[:, 1] .=== stored_vector)
 
@@ -102,10 +103,10 @@ import Logging: Warn
 
     xv_store = Matrix{TaylorN{Float64}}(undef, 2, 1)
     x_state = [1.0 + ξ[1], 2.0 + ξ[2]]
-    TaylorIntegration._store_state_column!(xv_store, 1, x_state)
+    TaylorIntegration._store_state!(xv_store, 1, x_state)
     x_state[1][0] = 30.0
     @test xv_store[1, 1][0] == 1.0
-    TaylorIntegration._store_state_column!(xv_store, 1, x_state)
+    TaylorIntegration._store_state!(xv_store, 1, x_state)
     @test xv_store[:, 1] == x_state
 
     xt1 = Taylor1.([1.0, 2.0], 2)
@@ -303,4 +304,74 @@ import Logging: Warn
     @test sol_kepler1.p[1, 1] !== kepler_cache.psol[1, 1]
     @test sol_kepler2.x != sol_kepler1_x_snapshot
     @test sol_kepler2.p != sol_kepler1_p_snapshot
+end
+
+@testset "Scalar and vector output at integration steps and prescribed times" begin
+    local TI = TaylorIntegration
+    f(x, p, t) = 2t
+    function f!(dx, x, p, t)
+        dx[1] = f(x[1], p, t)
+        return nothing
+    end
+
+    # Two steps with several samples inside each step and one at their common endpoint.
+    for trange in (0.0:0.125:1.0, 1.0:-0.125:0.0)
+        t0, tmax = first(trange), last(trange)
+        x0 = t0^2
+        opts = (maxsteps = 3, maxstepsize = 0.5)
+        scalar = taylorinteg(f, x0, t0, tmax, 6, 1e-16; opts...)
+        vector = taylorinteg(f!, [x0], t0, tmax, 6, 1e-16; opts...)
+        @test scalar.t == vector.t == trange[1:4:end]
+        @test scalar.x == vector.x[:, 1] == scalar.t .^ 2
+        @test scalar.p == vector.p[:, 1]
+
+        for (rhs, q0, reference) in ((f, x0, scalar), (f!, [x0], vector))
+            for (dense, output) in ((true, TI.DenseOutput()), (false, TI.NonDenseOutput()))
+                cache = TI.init_cache(output, t0, q0, opts.maxsteps, 6, rhs)
+                step = @inferred taylorinteg!(
+                    output, rhs, q0, t0, tmax, 1e-16, cache, nothing; opts...)
+                @test step.t == reference.t
+                @test step.x == reference.x
+                @test step.p == (dense ? reference.p : nothing)
+                @test step == taylorinteg!(
+                    Val(dense), rhs, q0, t0, tmax, 1e-16, cache, nothing; opts...)
+            end
+
+            output = TI.TimeRangeOutput(trange)
+            cache = TI.init_cache(output, q0, opts.maxsteps, 6, rhs)
+            sampled = @inferred taylorinteg!(
+                output, rhs, q0, t0, tmax, 1e-16, cache, nothing; opts...)
+            cache = TI.init_cache(Val(false), trange, q0, opts.maxsteps, 6, rhs)
+            sol = @inferred taylorinteg!(rhs, q0, trange, 1e-16, cache, nothing; opts...)
+            @test sampled == sol
+            sol2 = taylorinteg!(rhs, q0 .+ 1, trange, 1e-16, cache, nothing;
+                opts..., copy_solution = Val(false))
+            @test sol.t == sol2.t == trange
+            @test sol.x == taylorinteg(rhs, q0, trange, 6, 1e-16; opts...).x
+            @test vec(sol.x) == trange .^ 2
+            @test vec(sol2.x) == trange .^ 2 .+ 1
+            @test isnothing(sol.p)
+            @test_throws DimensionMismatch taylorinteg!(
+                rhs, q0, trange[1:end-1], 1e-16, cache, nothing; opts...)
+        end
+    end
+
+    # A non-dense solve must not return the polynomials from an earlier run.
+    cache = TI.init_cache(TI.DenseOutput(), 0.0, 0.0, 3, 6, f)
+    dense = taylorinteg!(TI.DenseOutput(), f, 0.0, 0.0, 1.0, 1e-16, cache, nothing)
+    sparse = taylorinteg!(TI.NonDenseOutput(), f, 1.0, 0.0, 1.0, 1e-16, cache, nothing)
+    @test !isnothing(dense.p)
+    @test isnothing(sparse.p)
+    @test sparse.x == dense.x .+ 1
+    cache = TI.init_cache(TI.NonDenseOutput(), 0.0, 0.0, 3, 6, f)
+    @test_throws ArgumentError taylorinteg!(
+        TI.DenseOutput(), f, 0.0, 0.0, 1.0, 1e-16, cache, nothing)
+
+    # Mixed time types and integer initial conditions use the promoted type.
+    for (rhs, q0) in ((f, 0), (f!, [0]), (f!, Real[0.0]))
+        sol = taylorinteg(rhs, q0, 0, 1.0, 6, 1e-16)
+        sampled = taylorinteg(rhs, q0, 0:1, 6, 1e-16)
+        @test eltype(sol.x) == eltype(sampled.x) == Float64
+        @test sol.x[end] == sampled.x[end] == 1.0
+    end
 end

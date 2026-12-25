@@ -241,7 +241,7 @@ function findroot!(
         _evaluate_root!(x_dx, dt_nr, x_dx_val, evalaux)
 
         tvS[nevents] = t0 + dt_nr
-        _store_state_column!(xvS, nevents, view(x_dx_val, 1:dof))
+        _store_state!(xvS, nevents, view(x_dx_val, 1:dof))
         gvS[nevents] = _stored_value(g_dg_val[1])
 
         nevents += 1
@@ -337,11 +337,12 @@ function taylorinteg(
     @assert order ≥ eventorder "`eventorder` must be less than or equal to `order`"
 
     # Allocation
+    output = _step_output(dense)
     q0 = _common_order(q0)
-    cache = init_cache(Val(dense), t0, q0, maxsteps, order, f!, params; parse_eqs)
+    cache = init_cache(output, t0, q0, maxsteps, order, f!, params; parse_eqs)
 
     return taylorinteg!(
-        Val(dense),
+        output,
         f!,
         g,
         q0,
@@ -361,8 +362,12 @@ function taylorinteg(
     )
 end
 
+function taylorinteg!(::Val{D}, f!::F, g, q0, t0, tmax, abstol, cache, params; kwargs...) where {D,F}
+    return taylorinteg!(_step_output(D), f!, g, q0, t0, tmax, abstol, cache, params; kwargs...)
+end
+
 function taylorinteg!(
-    dense::Val{D},
+    output::AbstractStepOutput,
     f!::F,
     g,
     q0::Array{U,1},
@@ -379,15 +384,14 @@ function taylorinteg!(
     minstepsize::T = zero(T),
     maxstepsize::T = T(Inf),
     copy_solution::Val = Val(true)
-) where {F,T<:Real,U<:Number,D}
+) where {F,T<:Real,U<:Number}
 
-    (; tv, xv, psol, xaux, t, x, dx, rv, parse_eqs) = cache
+    (; tv, xv, t, x, dx) = cache
 
     # Initial conditions
-    x0 = _stored_state(q0)
+    x0, sample = _working_state!(cache, output, q0)
     update_cache!(cache, t0, x0)
-    @inbounds tv[1] = t0
-    _store_state_column!(xv, 1, q0)
+    init_output!(output, cache, t0, tmax, q0)
     sign_tstep = copysign(1, tmax - t0)
 
     # Some auxiliary arrays for root-finding/event detection/Poincaré surface of section evaluation
@@ -411,8 +415,7 @@ function taylorinteg!(
     nevents = 1 #number of detected events
     while sign_tstep * t0 < sign_tstep * tmax
         δt_old = δt
-        δt = taylorstep!(parse_eqs, f!, t, x, dx, xaux, abstol, params, rv, reltol,
-                         minstepsize, maxstepsize) # δt is positive!
+        δt = taylorstep!(cache, f!, abstol, params, reltol, minstepsize, maxstepsize)
         # Below, δt has the proper sign according to the direction of the integration
         δt = _exact_step(t0, sign_tstep * δt, tmax, sign_tstep)
         if iszero(δt)
@@ -420,7 +423,8 @@ function taylorinteg!(
             break
         end
         evaluate!(x, δt, x0) # new initial condition
-        set_psol!(dense, psol, nsteps, x) # Store the Taylor polynomial solution
+        tnext = t0 + δt
+        save_step!(output, cache, nsteps + 1, t0, tnext, sign_tstep, x0, sample)
         g_tupl = g(dx, x, params, t)
         nevents = findroot!(
             t,
@@ -444,11 +448,9 @@ function taylorinteg!(
             nevents,
         )
         g_tupl_old = _stored_event_tuple(g_tupl)
-        t0 += δt
+        t0 = tnext
         update_cache!(cache, t0, x0)
         nsteps += 1
-        @inbounds tv[nsteps] = t0
-        _store_state_column!(xv, nsteps, x0)
         if nsteps > maxsteps
             @warn("""
             Maximum number of integration steps reached; exiting.
@@ -457,7 +459,7 @@ function taylorinteg!(
         end
     end
 
-    return build_solution(copy_solution, tv, xv, psol, tvS, xvS, gvS, nsteps, nevents)
+    return build_solution(copy_solution, tv, xv, psol(output, cache), tvS, xvS, gvS, nsteps, nevents)
 end
 
 function taylorinteg(
@@ -485,7 +487,7 @@ function taylorinteg(
 
     # Allocation
     q0 = _common_order(q0)
-    cache = init_cache(Val(false), trange, q0, maxsteps, order, f!, params; parse_eqs)
+    cache = init_cache(TimeRangeOutput(trange), q0, maxsteps, order, f!, params; parse_eqs)
 
     return taylorinteg!(
         f!,
@@ -524,14 +526,15 @@ function taylorinteg!(
     copy_solution::Val = Val(true)
 ) where {F,T<:Real,U<:Number}
 
-    (; tv, xv, xaux, x0, x1, t, x, dx, rv, parse_eqs) = cache
+    (; xv, t, x, dx) = cache
 
     # Initial conditions
-    @inbounds t0, t1, tmax = trange[1], trange[2], trange[end]
+    output = TimeRangeOutput(trange)
+    t0, tmax = first(trange), last(trange)
     sign_tstep = copysign(1, tmax - t0)
-    _copy_state!(x0, q0)
+    x0, sample = _working_state!(cache, output, q0)
     update_cache!(cache, t0, x0)
-    _store_state_column!(xv, 1, q0)
+    init_output!(output, cache, t0, tmax, q0)
 
     # Some auxiliary arrays for root-finding/event detection/Poincaré surface of section evaluation
     g_tupl = g(dx, x, params, t)
@@ -546,7 +549,8 @@ function taylorinteg!(
     evalaux = zero(first(x_dx_val))
 
     tvS = Array{U}(undef, maxsteps + 1)
-    xvS = similar(xv)
+    # The number of crossings can exceed the number of prescribed times.
+    xvS = similar(xv, size(xv, 1), length(tvS))
     gvS = similar(tvS)
 
     # Integration
@@ -555,8 +559,7 @@ function taylorinteg!(
     nevents = 1 #number of detected events
     while sign_tstep * t0 < sign_tstep * tmax
         δt_old = δt
-        δt = taylorstep!(parse_eqs, f!, t, x, dx, xaux, abstol, params, rv, reltol,
-                         minstepsize, maxstepsize) # δt is positive!
+        δt = taylorstep!(cache, f!, abstol, params, reltol, minstepsize, maxstepsize)
         # Below, δt has the proper sign according to the direction of the integration
         δt = _exact_step(t0, sign_tstep * δt, tmax, sign_tstep)
         if iszero(δt)
@@ -565,17 +568,8 @@ function taylorinteg!(
         end
         evaluate!(x, δt, x0) # new initial condition
         tnext = t0 + δt
-        # Evaluate solution at times within convergence radius
-        while sign_tstep * t1 < sign_tstep * tnext
-            evaluate!(x, t1 - t0, x1)
-            _store_state_column!(xv, iter, x1)
-            iter += 1
-            @inbounds t1 = trange[iter]
-        end
-        if δt == tmax - t0
-            _store_state_column!(xv, iter, x0)
-            break
-        end
+        iter, done = save_step!(output, cache, iter, t0, tnext, sign_tstep, x0, sample)
+        done && break
         g_tupl = g(dx, x, params, t)
         nevents = findroot!(
             t,
