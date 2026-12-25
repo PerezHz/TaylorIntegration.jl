@@ -371,7 +371,7 @@ function taylorinteg!(
     f::F,
     q0::Union{U,Vector{U}},
     t0::T,
-    tmax::T,
+    tmax::S,
     abstol::T,
     cache::AbstractTaylorIntegrationCache,
     params;
@@ -380,7 +380,14 @@ function taylorinteg!(
     minstepsize::T = zero(T),
     maxstepsize::T = T(Inf),
     copy_solution::Val = Val(true)
-) where {F,T<:Real,U<:Number}
+) where {F,T<:Real,S<:Real,U<:Number}
+
+    # Use the same time type in _exact_step for both endpoints of trange.
+    if T !== S
+        tf = convert(T, tmax)
+        tf == tmax || throw(ArgumentError("The final time must be exactly representable as $T"))
+        tmax = tf
+    end
 
     # Initial conditions
     x0, sample = _working_state!(cache, output, q0)
@@ -441,7 +448,9 @@ Use `TaylorIntegration.DenseOutput()` to store the Taylor polynomials at each
 step or `TaylorIntegration.NonDenseOutput()` to save only the times and states.
 The arguments `Val(true)` and `Val(false)` are also accepted, respectively.
 With a `trange`, the solution is evaluated only at the prescribed times.
-This uses `TaylorIntegration.TimeRangeOutput(trange)` internally.
+This uses `TaylorIntegration.TimeRangeOutput(trange)` internally. If the
+initial and final times are of different types, the final time must be
+exactly representable in the type of the initial time.
 
 The keyword `copy_solution` controls whether the returned solution owns its
 storage:

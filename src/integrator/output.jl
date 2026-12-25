@@ -62,14 +62,16 @@ assigned entries of `psol` when possible. See also [`init_psol`](@ref).
 @inline set_psol!(::NonDenseOutput, psol, nsteps, x) = nothing
 
 """
-    init_output!(::AbstractStepOutput, cache, t0, tmax, q0)
+    init_output!(output::AbstractStepOutput, cache, t0, tmax, q0)
     init_output!(output::TimeRangeOutput, cache, t0, tmax, q0)
 
 Store the initial conditions `q0` in `cache.xv`. For output at each
 integration step, store `t0` in `cache.tv[1]`. For `TimeRangeOutput(trange)`,
 check the length of `trange` and the initial and final times.
 """
-function init_output!(::AbstractStepOutput, cache, t0, tmax, q0)
+function init_output!(output::AbstractStepOutput, cache, t0, tmax, q0)
+    # Check for dense output before writing to cache.tv, which may be trange.
+    psol(output, cache)
     cache.tv[1] = t0
     _store_state!(cache.xv, 1, q0)
 end
@@ -95,7 +97,7 @@ Return the next output index and whether the last prescribed time has been reach
 function save_step!(output::AbstractStepOutput, cache, iter, t0, tnext, sign_tstep, x0, sample)
     cache.tv[iter] = tnext
     # The first entry of cache.xv corresponds to the initial conditions
-    set_psol!(output, psol(output, cache), iter - 1, cache.x)
+    set_psol!(output, cache.psol, iter - 1, cache.x)
     _store_state!(cache.xv, iter, x0)
     return iter + 1, false
 end

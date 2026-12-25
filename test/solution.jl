@@ -367,6 +367,36 @@ end
     @test_throws ArgumentError taylorinteg!(
         TI.DenseOutput(), f, 0.0, 0.0, 1.0, 1e-16, cache, nothing)
 
+    # A cache initialized with trange must not overwrite the prescribed times.
+    for (output, t0) in ((TI.DenseOutput(), 0.0), (Val(true), 0.125))
+        trange = [0.0, 0.5, 1.0]
+        cache = TI.init_cache(TI.TimeRangeOutput(trange), 0.0, 8, 6, f)
+        @test_throws ArgumentError taylorinteg!(
+            output, f, 0.0, t0, 1.0, 1e-16, cache, nothing; maxstepsize = 0.25)
+        @test trange == [0.0, 0.5, 1.0]
+        sol = taylorinteg!(f, 0.0, trange, 1e-16, cache, nothing)
+        @test sol.x == [0.0, 0.25, 1.0]
+    end
+
+    # The initial and final times in trange may be of different types.
+    @testset "Mixed times in trange" for trange in (Real[0.0, 0.5, 1], Real[1.0, 0.5, 0])
+        t0, tmax = first(trange), last(trange)
+        opts = (reltol = 0.0, minstepsize = 0.0, maxstepsize = 0.25)
+        for (rhs, q0) in ((f, t0^2), (f!, [t0^2]))
+            cache = TI.init_cache(Val(false), trange, q0, 8, 6, rhs)
+            sol = taylorinteg!(rhs, q0, trange, 1e-16, cache, nothing; opts...)
+            @test sol.t == trange
+            @test vec(sol.x) == trange .^ 2
+            @test sol == taylorinteg!(TI.TimeRangeOutput(trange), rhs, q0,
+                t0, tmax, 1e-16, cache, nothing; opts...)
+        end
+    end
+
+    # Rounding the final time would change the integration interval.
+    trange = Real[0.0, 1//10]
+    cache = TI.init_cache(Val(false), trange, 0.0, 8, 6, f)
+    @test_throws ArgumentError taylorinteg!(f, 0.0, trange, 1e-16, cache, nothing)
+
     # Mixed time types and integer initial conditions use the promoted type.
     for (rhs, q0) in ((f, 0), (f!, [0]), (f!, Real[0.0]))
         sol = taylorinteg(rhs, q0, 0, 1.0, 6, 1e-16)
