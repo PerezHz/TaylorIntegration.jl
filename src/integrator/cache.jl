@@ -270,7 +270,26 @@ end
 
 # init_cache
 
-# Accept the original Val arguments at the cache construction boundary.
+"""
+    init_cache(output, t0, x0, maxsteps, order, f, params[=nothing]; parse_eqs=true)
+    init_cache(output, t0, q0, maxsteps, order, f!, params[=nothing]; parse_eqs=true)
+    init_cache(output::TimeRangeOutput, x0, maxsteps, order, f, params[=nothing]; parse_eqs=true)
+    init_cache(output::TimeRangeOutput, q0, maxsteps, order, f!, params[=nothing]; parse_eqs=true)
+    init_cache(dense::Val, t0, args...; kwargs...)
+    init_cache(::Val{false}, trange::AbstractVector, args...; kwargs...)
+
+Initialize the Taylor expansions and the auxiliary arrays needed by
+[`taylorinteg!`](@ref) for one or several dependent variables.
+
+For `DenseOutput()` and `NonDenseOutput()`, allocate storage for the initial
+conditions and at most `maxsteps` integration steps. For
+`TimeRangeOutput(trange)`, the initial time is `first(trange)` and the
+solution is stored only at the times specified by `trange`.
+
+The arguments `Val(true)` and `Val(false)` are also accepted for dense and
+non-dense output, respectively. A call with `Val(false), trange` is
+equivalent to a call with `TimeRangeOutput(trange)`.
+"""
 init_cache(::Val{D}, t0::Real, args...; kwargs...) where {D} =
     init_cache(_step_output(D), t0, args...; kwargs...)
 init_cache(::Val{false}, trange::AbstractVector, args...; kwargs...) =

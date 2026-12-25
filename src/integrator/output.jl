@@ -1,6 +1,9 @@
 # This file is part of the TaylorIntegration.jl package; MIT licensed
 
+"""Abstract type for the output of [`taylorinteg!`](@ref)."""
 abstract type AbstractOutput end
+
+"""Abstract type for the output at each integration step."""
 abstract type AbstractStepOutput <: AbstractOutput end
 
 """Save the time, state and Taylor polynomial at each integration step."""
@@ -14,9 +17,21 @@ struct TimeRangeOutput{V<:AbstractVector} <: AbstractOutput
     trange::V
 end
 
+"""
+    _step_output(dense::Bool)
+
+Return `DenseOutput()` if `dense` is `true` and `NonDenseOutput()` otherwise.
+"""
 _step_output(dense::Bool) = dense ? DenseOutput() : NonDenseOutput()
 
-# A dense cache can also be used for a run that only saves the states.
+"""
+    psol(::DenseOutput, cache)
+    psol(::NonDenseOutput, cache)
+
+For dense output, return `cache.psol` or throw an `ArgumentError` if it
+is `nothing`. For non-dense output, return `nothing` even if the cache
+was initialized with `DenseOutput()`.
+"""
 function psol(::DenseOutput, cache)
     isnothing(cache.psol) && throw(ArgumentError("Dense output requires a dense cache"))
     return cache.psol
@@ -46,6 +61,14 @@ assigned entries of `psol` when possible. See also [`init_psol`](@ref).
 @inline set_psol!(::DenseOutput, psol, nsteps, x::Vector) = _store_state!(psol, nsteps, x)
 @inline set_psol!(::NonDenseOutput, psol, nsteps, x) = nothing
 
+"""
+    init_output!(::AbstractStepOutput, cache, t0, tmax, q0)
+    init_output!(output::TimeRangeOutput, cache, t0, tmax, q0)
+
+Store the initial conditions `q0` in `cache.xv`. For output at each
+integration step, store `t0` in `cache.tv[1]`. For `TimeRangeOutput(trange)`,
+check the length of `trange` and the initial and final times.
+"""
 function init_output!(::AbstractStepOutput, cache, t0, tmax, q0)
     cache.tv[1] = t0
     _store_state!(cache.xv, 1, q0)
@@ -63,11 +86,15 @@ end
 """
     save_step!(output, cache, iter, t0, tnext, sign_tstep, x0, sample)
 
-Save the solution on the step from `t0` to `tnext`. Return the next output
-index and whether the last prescribed time has been reached.
+Save the solution `x0` at time `tnext` and, for dense output, the Taylor
+polynomial(s) computed at `t0`. For `TimeRangeOutput(trange)`, evaluate
+the solution only at the times specified by `trange` within the step.
+
+Return the next output index and whether the last prescribed time has been reached.
 """
 function save_step!(output::AbstractStepOutput, cache, iter, t0, tnext, sign_tstep, x0, sample)
     cache.tv[iter] = tnext
+    # The first entry of cache.xv corresponds to the initial conditions
     set_psol!(output, psol(output, cache), iter - 1, cache.x)
     _store_state!(cache.xv, iter, x0)
     return iter + 1, false
@@ -82,12 +109,21 @@ function save_step!(output::TimeRangeOutput, cache, iter, t0, tnext, sign_tstep,
         iter += 1
     end
     if tnext == last(trange)
+        # The solution at the final time has already been evaluated
         _store_state!(cache.xv, iter, x0)
         return iter + 1, true
     end
     return iter, false
 end
 
+"""
+    build_solution(copy_solution::Val, output::AbstractStepOutput, cache, nsteps)
+    build_solution(copy_solution::Val, output::TimeRangeOutput, cache, nsteps)
+
+Build a [`TaylorSolution`](@ref) from the first `nsteps` stored values
+and, for dense output, the first `nsteps - 1` Taylor expansions.
+For `TimeRangeOutput(trange)`, use all the values stored in `cache.xv`.
+"""
 build_solution(copy_solution::Val, output::AbstractStepOutput, cache, nsteps) =
     build_solution(copy_solution, cache.tv, cache.xv, psol(output, cache), nsteps)
 build_solution(copy_solution::Val, output::TimeRangeOutput, cache, nsteps) =

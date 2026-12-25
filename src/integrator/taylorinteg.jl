@@ -148,7 +148,14 @@ function _store_state!(xv::AbstractMatrix{U}, nsteps::Int,
     return nothing
 end
 
-# Promote integer initial conditions and mixed time and tolerance types.
+"""
+    _promote_state(x0::Number, t0)
+    _promote_state(q0::Vector, t0)
+
+Return the initial condition `x0` promoted with `t0`. For several dependent
+variables, convert the components of `q0` to the type obtained by promoting
+`first(q0)` with `t0`.
+"""
 _promote_state(x0::Number, t0) = first(promote(x0, t0))
 function _promote_state(q0::Vector, t0)
     U = typeof(_promote_state(first(q0), t0))
@@ -172,12 +179,14 @@ function taylorinteg(
     maxstepsize::V = V(Inf)
 ) where {U<:Number,T<:Real,S<:Real,V<:Real}
 
+    # Promote integer initial conditions and mixed time and tolerance types
     if U <: Integer || T !== S || T !== V
         t0, tmax, abstol, reltol, minstepsize, maxstepsize, _ = promote(
             t0, tmax, abstol, reltol, minstepsize, maxstepsize, one(Float64))
         q0 = _promote_state(q0, t0)
     end
 
+    # Allocation
     output = _step_output(dense)
     q0 = _common_order(q0)
     cache = init_cache(output, t0, q0, maxsteps, order, f, params; parse_eqs)
@@ -290,6 +299,7 @@ function taylorinteg(
     maxstepsize::V = V(Inf)
 ) where {U<:Number,T<:Real,V<:Real}
 
+    # Promote integer initial conditions and mixed time and tolerance types
     if U <: Integer || T !== V
         t0, abstol, reltol, minstepsize, maxstepsize, _ = promote(
             first(trange), abstol, reltol, minstepsize, maxstepsize, one(Float64))
@@ -297,22 +307,40 @@ function taylorinteg(
         trange = trange .* one(t0)
     end
 
+    # Check if trange is increasingly or decreasingly sorted
     @assert (issorted(trange) || issorted(trange, rev = true)) "`trange` or `reverse(trange)` must be sorted"
 
+    # Allocation
     q0 = _common_order(q0)
     cache = init_cache(TimeRangeOutput(trange), q0, maxsteps, order, f, params; parse_eqs)
     return taylorinteg!(f, q0, trange, abstol, cache, params; maxsteps, reltol,
                         minstepsize, maxstepsize, copy_solution=Val(false))
 end
 
-# Working state at a step endpoint and, for trange, at intermediate times.
+"""
+    _working_state!(::ScalarCache, output, x0::Number)
+    _working_state!(cache::VectorCache, ::AbstractStepOutput, q0::Vector)
+    _working_state!(cache::VectorTRangeCache, ::TimeRangeOutput, q0::Vector)
+
+For one dependent variable, return `(x0, nothing)`. For several dependent
+variables, copy the initial conditions `q0` into `cache.x0` and return
+`(cache.x0, nothing)` or `(cache.x0, cache.x1)`. The auxiliary vector
+`cache.x1` is used to evaluate the solution at the times specified by `trange`.
+"""
 _working_state!(::ScalarCache, output, x0::Number) = (x0, nothing)
 _working_state!(cache::VectorCache, ::AbstractStepOutput, q0::Vector) =
     (_copy_state!(cache.x0, q0), nothing)
 _working_state!(cache::VectorTRangeCache, ::TimeRangeOutput, q0::Vector) =
     (_copy_state!(cache.x0, q0), cache.x1)
 
-# Scalars return a new value. Vectors are evaluated in the supplied working array.
+"""
+    _evaluate_step!(x::Taylor1, δt, dest)
+    _evaluate_step!(x::Vector, δt, dest)
+
+Evaluate the Taylor expansion(s) `x` at `δt`. For one dependent variable,
+return `evaluate(x, δt)`. For several dependent variables, store the result
+in the preallocated vector `dest` and return it.
+"""
 _evaluate_step!(x::Taylor1, δt, dest) = evaluate(x, δt)
 
 function _evaluate_step!(x::Vector, δt, dest)
@@ -320,7 +348,7 @@ function _evaluate_step!(x::Vector, δt, dest)
     return dest
 end
 
-# Preserve the original in-place calling conventions.
+# taylorinteg!
 function taylorinteg!(::Val{D}, f::F, q0, t0, tmax, abstol, cache, params; kwargs...) where {D,F}
     return taylorinteg!(_step_output(D), f, q0, t0, tmax, abstol, cache, params; kwargs...)
 end
@@ -354,27 +382,31 @@ function taylorinteg!(
     copy_solution::Val = Val(true)
 ) where {F,T<:Real,U<:Number}
 
+    # Initial conditions
     x0, sample = _working_state!(cache, output, q0)
     update_cache!(cache, t0, x0)
     init_output!(output, cache, t0, tmax, q0)
     sign_tstep = copysign(1, tmax - t0)
 
+    # Integration
     nsteps = 1
-    iter = 2
+    iter = 2 # next index in cache.xv
     while sign_tstep * t0 < sign_tstep * tmax
         δt = taylorstep!(cache, f, abstol, params, reltol, minstepsize, maxstepsize)
         if iszero(δt)
             @warn("""The step-size is zero; aborting integration.""")
             break
         end
+        # Below, δt has the proper sign according to the direction of the integration
         δt = _exact_step(t0, sign_tstep * δt, tmax, sign_tstep)
         if iszero(δt)
             @warn("""The step-size is below the resolution of the time variable; aborting integration.""")
             break
         end
 
-        x0 = _evaluate_step!(cache.x, δt, x0)
+        x0 = _evaluate_step!(cache.x, δt, x0) # new initial condition
         tnext = t0 + δt
+        # Several values of trange may correspond to the same integration step
         iter, done = save_step!(output, cache, iter, t0, tnext, sign_tstep, x0, sample)
         done && break
 
