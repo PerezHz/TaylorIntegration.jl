@@ -516,6 +516,15 @@ end
     @test sol.tevents == [0.25]
     @test sol.gresids == [0.0]
 
+    # Allow for roundoff relative to the elapsed time when integrating
+    # backwards to zero. A crossing further inside the interval is retained.
+    near_zero(dx, x, p, t) = (true, t - p)
+    for offset in (1.25eps(), 2eps())
+        sol = taylorinteg(f!, near_zero, [1.5], [1.5, 0.0], 8, 1e-16, offset;
+                          maxstepsize = 1.375)
+        @test sol.tevents == (offset < 1.5eps() ? Float64[] : [offset])
+    end
+
     # An event may depend on time alone, also during jet transport.
     gt(dx, x, p, t) = (true, t - 0.125)
     for h in (0.25, 1.0)

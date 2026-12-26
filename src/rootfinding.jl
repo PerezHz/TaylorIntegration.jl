@@ -286,7 +286,8 @@ function findroot!(events::RootFindingCache, x, g_val, t0, other, δt, laststep)
     # the elapsed time, also when integrating backwards to zero.
     tevent = t0 + dt_nr
     tf = t0 + δt
-    if laststep && abs(constant_term(tevent) - tf) <= eps(abs(tf - events.tstart))
+    if laststep && tf isa AbstractFloat &&
+       abs(constant_term(tevent) - tf) <= eps(one(tf)) * abs(tf - events.tstart)
         return nothing
     end
 
@@ -322,8 +323,10 @@ roots of the `n`-th derivative of `cond2`, which is computed via automatic
 differentiation.
 
 A crossing requires a change of sign and `cond1` must be `true` at both
-ends of the step. At most one crossing per step is detected. Decrease
-`maxstepsize` if several crossings may occur within a step.
+ends of the step. A root within machine precision of the final time,
+relative to the length of the integration interval, is treated as an
+endpoint. At most one crossing per step is detected. Decrease `maxstepsize`
+if several crossings may occur within a step.
 
 The keyword arguments are:
 - `maxsteps[=500]`: maximum number of integration steps.
