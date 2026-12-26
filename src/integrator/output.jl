@@ -118,6 +118,20 @@ end
 end
 
 """
+    _clear_unsaved!(xv, nsaved)
+
+Set the entries after the first `nsaved` prescribed times to `NaN`.
+A previous integration may have reached more of the prescribed times.
+"""
+function _clear_unsaved!(xv, nsaved)
+    n = size(xv, ndims(xv))
+    if nsaved < n
+        fill!(selectdim(xv, ndims(xv), nsaved+1:n), NaN)
+    end
+    return nothing
+end
+
+"""
     build_solution(copy_solution::Val, output::AbstractStepOutput, cache, nsteps)
     build_solution(copy_solution::Val, output::TimeRangeOutput, cache, nsaved, events...)
 
@@ -139,9 +153,6 @@ function build_solution(copy_solution::Val, output::TimeRangeOutput, cache, nsav
             _store_state!(xv, nsaved, q0)
         end
     end
-    if nsaved < length(trange)
-        # A previous integration may have reached more of the prescribed times.
-        fill!(selectdim(xv, ndims(xv), nsaved+1:length(trange)), NaN)
-    end
+    _clear_unsaved!(xv, nsaved)
     return build_solution(copy_solution, trange, xv, events...)
 end

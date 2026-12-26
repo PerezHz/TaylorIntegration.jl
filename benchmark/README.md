@@ -8,7 +8,8 @@
 | `Kepler` | parsed; dense; `trange`; in-place (isolates the integration loop) |
 | `Scalar` | parsed, unparsed and no macro, including `trange` and in-place integration |
 | `Pendulum` | root finding with step and `trange` output, including an unparsed 64-variable problem with no crossings |
-| `Lyapunov`, `JetTransport` | the other integrators (parsed) |
+| `Lyapunov` | Lyapunov spectrum of the Lorenz system with step and `trange` output (parsed) |
+| `JetTransport` | jet transport (parsed) |
 | `Overhead` | per-call costs: cache construction, `_determine_parsing!`, `_exact_step` |
 | `Interface` | native vs. common interface (needs `OrdinaryDiffEqCore` and `SciMLBase`) |
 

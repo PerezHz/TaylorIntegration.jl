@@ -15,4 +15,10 @@ let
         lyap_taylorinteg(lorenz!, $q0, $t0, $tf, $order, $abstol, $pars;
             maxsteps = $maxsteps, parse_eqs = true),
         setup = (variables!("δ", order = 1, numvars = 3, nowarn = true)), evals = 1), steps = n)
+
+    trange = collect(range(t0, tf, length = 1001))
+    add!("Lyapunov", "lorenz/parsed trange", @benchmarkable(
+        lyap_taylorinteg(lorenz!, $q0, $trange, $order, $abstol, $pars;
+            maxsteps = $maxsteps, parse_eqs = true),
+        setup = (variables!("δ", order = 1, numvars = 3, nowarn = true)), evals = 1), steps = n)
 end
