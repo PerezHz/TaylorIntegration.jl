@@ -379,8 +379,29 @@ end
         end
     end
 
+    # Repeated times at the beginning and end of an integration step.
+    g(dx, x, p, t) = (true, x[1])
+    times = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0]
+    for trange in (times, reverse(times))
+        t0 = first(trange)
+        for args in ((f, t0^2), (f!, [t0^2]), (f!, g, [t0^2]))
+            sol = taylorinteg(args..., trange, 6, 1e-16; maxstepsize = 0.5)
+            @test vec(sol.x) == trange .^ 2
+            stopped = @test_logs (Warn, r"Maximum number of integration steps") taylorinteg(
+                args..., trange, 6, 1e-16; maxsteps = 1, maxstepsize = 0.5)
+            @test vec(stopped.x)[1:4] == trange[1:4] .^ 2
+            @test all(isnan, vec(stopped.x)[5:6])
+            initial = taylorinteg(args..., fill(t0, 3), 6, 1e-16)
+            @test vec(initial.x) == fill(t0^2, 3)
+        end
+    end
+
     # A non-dense solve must not return the polynomials from an earlier run.
     cache = TI.init_cache(TI.DenseOutput(), 0.0, 0.0, 3, 6, f)
+    args = (cache.tv, cache.xv, cache.psol, cache.t, cache.x, cache.rv, cache.parse_eqs)
+    C = TI.ScalarCache{typeof.(args)...}
+    @test typeof(@inferred TI.ScalarCache(args...)) === C
+    @test typeof(@inferred C(args...)) === C
     dense = taylorinteg!(TI.DenseOutput(), f, 0.0, 0.0, 1.0, 1e-16, cache, nothing)
     sparse = taylorinteg!(TI.NonDenseOutput(), f, 1.0, 0.0, 1.0, 1e-16, cache, nothing)
     @test !isnothing(dense.p)
@@ -391,9 +412,11 @@ end
         TI.DenseOutput(), f, 0.0, 0.0, 1.0, 1e-16, cache, nothing)
 
     # A cache initialized with trange must not overwrite the prescribed times.
-    for (output, t0) in ((TI.DenseOutput(), 0.0), (Val(true), 0.125))
+    for (output, t0) in ((TI.DenseOutput(), 0.0), (Val(true), 0.125),
+                        (TI.NonDenseOutput(), 0.0), (Val(false), 0.125))
         trange = [0.0, 0.5, 1.0]
         cache = TI.init_cache(TI.TimeRangeOutput(trange), 0.0, 8, 6, f)
+        @test cache.tv === trange
         @test_throws ArgumentError taylorinteg!(
             output, f, 0.0, t0, 1.0, 1e-16, cache, nothing; maxstepsize = 0.25)
         @test trange == [0.0, 0.5, 1.0]

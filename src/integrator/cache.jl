@@ -19,6 +19,13 @@ xaux(c::AbstractVectorCache) = c.xaux
 
 # ScalarCache
 
+"""
+    ScalarCache(tv, xv, psol, t, x, rv, parse_eqs)
+
+Initialize the cache for one dependent variable using `tv` to store the
+time at each step. For output at prescribed times, use [`init_cache`](@ref)
+with `TimeRangeOutput(trange)` instead.
+"""
 struct ScalarCache{TV,XV,PSOL,T,X,RV,PARSE_EQS} <: AbstractTaylorIntegrationCache
     tv::TV
     xv::XV
@@ -27,6 +34,12 @@ struct ScalarCache{TV,XV,PSOL,T,X,RV,PARSE_EQS} <: AbstractTaylorIntegrationCach
     x::X
     rv::RV
     parse_eqs::PARSE_EQS
+    # The prescribed times belong to the caller and must not be overwritten.
+    borrowed_times::Bool
+end
+
+function (C::Type{<:ScalarCache})(tv, xv, psol, t, x, rv, parse_eqs)
+    return C(tv, xv, psol, t, x, rv, parse_eqs, false)
 end
 
 # VectorCache
@@ -360,6 +373,7 @@ function init_cache(
         x,
         rv,
         _parse_eqs_val(parse_eqs),
+        true,
     )
     fill!(cache.xv, T(NaN))
     return cache

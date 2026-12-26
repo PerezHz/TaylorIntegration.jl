@@ -327,7 +327,12 @@ variables, copy the initial conditions `q0` into `cache.x0` and return
 `(cache.x0, nothing)` or `(cache.x0, cache.x1)`. The auxiliary vector
 `cache.x1` is used to evaluate the solution at the times specified by `trange`.
 """
-_working_state!(::ScalarCache, output, x0::Number) = (x0, nothing)
+function _working_state!(cache::ScalarCache, output, x0::Number)
+    if output isa AbstractStepOutput && cache.borrowed_times
+        throw(ArgumentError("Expected a range of output times"))
+    end
+    return x0, nothing
+end
 function _working_state!(cache::VectorCache, ::AbstractStepOutput, q0::Vector)
     # Specify the type of x0 here to keep the type parameters of VectorCache.
     x0 = cache.x0::typeof(q0)

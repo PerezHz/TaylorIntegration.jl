@@ -70,7 +70,7 @@ integration step, store `t0` in `cache.tv[1]`. For `TimeRangeOutput(trange)`,
 check the length of `trange` and the initial and final times.
 """
 function init_output!(output::AbstractStepOutput, cache, t0, tmax, q0)
-    # Check for dense output before writing to cache.tv, which may be trange.
+    # Check for dense output before writing to cache.tv.
     psol(output, cache)
     cache.tv[1] = t0
     _store_state!(cache.xv, 1, q0)
@@ -104,18 +104,17 @@ end
 
 @inline function save_step!(output::TimeRangeOutput, cache, iter, t0, tnext, sign_tstep, x0, sample)
     trange = output.trange
-    # Use the next expansion for samples exactly at an interior step boundary.
     while sign_tstep * trange[iter] < sign_tstep * tnext
         x1 = _evaluate_step!(cache.x, trange[iter] - t0, sample)
         _store_state!(cache.xv, iter, x1)
         iter += 1
     end
-    if tnext == last(trange)
-        # The solution at the final time has already been evaluated
+    # Save all occurrences of the step endpoint, also if maxsteps is reached.
+    while iter <= length(trange) && trange[iter] == tnext
         _store_state!(cache.xv, iter, x0)
-        return iter + 1, true
+        iter += 1
     end
-    return iter, false
+    return iter, iter > length(trange)
 end
 
 """
@@ -132,6 +131,14 @@ build_solution(copy_solution::Val, output::AbstractStepOutput, cache, nsteps) =
 
 function build_solution(copy_solution::Val, output::TimeRangeOutput, cache, nsaved, events...)
     trange, xv = output.trange, cache.xv
+    # The initial time may be repeated even if no step was taken.
+    if nsaved == 1
+        q0 = xv isa AbstractVector ? xv[1] : view(xv, :, 1)
+        while nsaved < length(trange) && trange[nsaved+1] == first(trange)
+            nsaved += 1
+            _store_state!(xv, nsaved, q0)
+        end
+    end
     if nsaved < length(trange)
         # A previous integration may have reached more of the prescribed times.
         fill!(selectdim(xv, ndims(xv), nsaved+1:length(trange)), NaN)
