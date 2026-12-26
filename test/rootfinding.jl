@@ -6,6 +6,39 @@ using LinearAlgebra: norm
 using Logging
 import Logging: Warn
 
+module TestSurfaceCrossing
+using TaylorIntegration, Test, Logging
+import TaylorIntegration: surfacecrossing
+
+# NEOs.jl extends surfacecrossing for its own event type.
+struct RootFindingEvent{U<:Number}
+    flag::Bool
+    func::Taylor1{U}
+end
+
+surfacecrossing(old::RootFindingEvent, new::RootFindingEvent, eventorder::Int) =
+    surfacecrossing((old.flag, old.func), (new.flag, new.func), eventorder)
+
+@testset "Extending `surfacecrossing`" begin
+    u, v = variables(JetSpace(order = 2, variables = [:u, :v]))
+    for x in (0.0, Taylor1(2), u + v)
+        a = RootFindingEvent(true, Taylor1([x - 1, x + 1], 1))
+        b = RootFindingEvent(true, Taylor1([x + 1, x + 1], 1))
+        c = RootFindingEvent(true, Taylor1([x - 1, x - 1], 1))
+        z = RootFindingEvent(true, Taylor1([x, x], 1))
+        @test (@test_logs min_level = Logging.Warn surfacecrossing(a, b, 0))
+        @test surfacecrossing(b, a, 0)
+        @test !surfacecrossing(a, b, 1)
+        @test !surfacecrossing(a, c, 0)
+        @test surfacecrossing(a, c, 1)
+        @test !surfacecrossing(a, z, 0)
+        @test !surfacecrossing(z, b, 0)
+        @test !surfacecrossing(RootFindingEvent(false, a.func), b, 0)
+        @test !surfacecrossing(a, RootFindingEvent(false, b.func), 0)
+    end
+end
+end
+
 @testset "Testing `rootfinding.jl`" begin
 
     max_iters_reached() = "Maximum number of integration steps reached; exiting.\n"

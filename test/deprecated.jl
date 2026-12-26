@@ -73,3 +73,37 @@ using Test
         @test xv == [0.0 1.0; 0.0 2.0]
     end
 end
+
+@testset "Deprecated root-finding methods" begin
+    local TI = TaylorIntegration
+    t = Taylor1([1.0, 1.0], 4)
+    x = [t - 0.25]
+    dx = [one(t)]
+    g = (true, x[1])
+    @test_deprecated r"_stored_event_tuple" begin
+        stored = TI._stored_event_tuple(g)
+        @test stored == g
+        @test stored[2] !== g[2]
+    end
+
+    tvS, xvS, gvS = zeros(2), zeros(1, 2), zeros(2)
+    x_dx = vcat(x, dx)
+    x_dx_val = zeros(2)
+    g_dg = [zero(t), zero(t)]
+    g_dg_val = zeros(2)
+    for flag in (false, true)
+        g_old = (flag, t - 1.25)
+        @test_deprecated r"findroot!.*deprecated" begin
+            n = TI.findroot!(
+                t, x, dx, g_old, g, 0, tvS, xvS, gvS, 1.0, 1.0,
+                x_dx, x_dx_val, g_dg, g_dg_val, 0.0, eps(), 10, 2,
+            )
+            @test n == (flag ? 3 : 2)
+            @test tvS == [0.0, flag ? 0.25 : 0.0]
+            if flag
+                @test xvS[1, 2] == gvS[2] == 0.0
+                @test x_dx_val == [0.0, 1.0]
+            end
+        end
+    end
+end

@@ -151,6 +151,29 @@ function build_solution(copy_solution::Val, output::TimeRangeOutput, cache, nsav
 end
 
 """
+    surfacecrossing(g_old, g_now, eventorder::Int)
+    surfacecrossing(a::Number, b::Number)
+
+Return `true` if the first component of both event tuples is `true`
+and the coefficients of order `eventorder` have constant terms of
+opposite signs. If the coefficients `a` and `b` are given, check only
+the signs of their constant terms.
+"""
+function surfacecrossing(
+    g_old::Tuple{Bool,Taylor1{T}},
+    g_now::Tuple{Bool,Taylor1{T}},
+    eventorder::Int,
+) where {T<:Number}
+    (g_old[1] && g_now[1]) || return false
+    return surfacecrossing(g_old[2][eventorder], g_now[2][eventorder])
+end
+
+function surfacecrossing(a::Number, b::Number)
+    g_product = constant_term(a) * constant_term(b)
+    return g_product < zero(g_product)
+end
+
+"""
     nrconvergencecriterion(g_val, nrabstol::T, nriter::Int, newtoniter::Int) where {T<:Real}
 
 A rudimentary convergence criterion for the Newton-Raphson root-finding process.
@@ -219,7 +242,7 @@ function findroot!(events::RootFindingCache{G,T,U}, cache, params, t0, δt, last
         g_val = Taylor1(U[c + zero(first(cache.x)[0]) for c in g_val.coeffs], order(g_val))
     end
     coeff = g_val[eventorder]
-    if g_old[1] && constant_term(g_old[2]) * constant_term(coeff) < 0
+    if g_old[1] && surfacecrossing(g_old[2], coeff)
         findroot!(events, cache.x, g_val, t0, g_old[2], -δt_old, false)
     end
 
@@ -228,7 +251,7 @@ function findroot!(events::RootFindingCache{G,T,U}, cache, params, t0, δt, last
         # before evaluating the first component of g at the other endpoint.
         p = iszero(eventorder) ? g_val : derivative(g_val, eventorder)
         g_end = evaluate(p, δt)
-        if constant_term(p[0]) * constant_term(g_end) < 0
+        if surfacecrossing(p[0], g_end)
             x = _shifted_polynomial.(cache.x, δt)
             dx = _shifted_polynomial.(cache.dx, δt)
             if first(g(dx, x, params, cache.t + δt))
@@ -244,13 +267,14 @@ function findroot!(events::RootFindingCache{G,T,U}, cache, params, t0, δt, last
 end
 
 """
-    findroot!(events, x, g_val, t0, other, δt, laststep)
+    _refine_root!(events, g_val, other, δt, laststep)
 
-Refine the estimate of a crossing between `t0` and `t0 + δt` and store
-the time, the value of the solution and the residual at the crossing.
+Refine the estimate of a crossing by the Newton-Raphson method. Return
+the time relative to the center of the Taylor expansion and leave the
+residual in `events.g_dg_val[1]`.
 """
-function findroot!(events::RootFindingCache, x, g_val, t0, other, δt, laststep)
-    (; eventorder, g_dg, g_dg_val, x_val, evalaux, nrabstol, newtoniter, nevents) = events
+function _refine_root!(events, g_val, other, δt, laststep)
+    (; eventorder, g_dg, g_dg_val, evalaux, nrabstol, newtoniter) = events
     # For the last step g_val is already the derivative of order eventorder.
     # Use linear interpolation for the first guess.
     coeff = laststep ? g_val[0] : g_val[eventorder]
@@ -281,6 +305,18 @@ function findroot!(events::RootFindingCache, x, g_val, t0, other, δt, laststep)
     nriter == newtoniter + 1 && @warn("""
       Newton-Raphson did not converge for prescribed tolerance and maximum allowed iterations.
       """)
+    return dt_nr
+end
+
+"""
+    findroot!(events, x, g_val, t0, other, δt, laststep)
+
+Refine the estimate of a crossing between `t0` and `t0 + δt` and store
+the time, the value of the solution and the residual at the crossing.
+"""
+function findroot!(events::RootFindingCache, x, g_val, t0, other, δt, laststep)
+    (; x_val, evalaux, g_dg_val, nevents) = events
+    dt_nr = _refine_root!(events, g_val, other, δt, laststep)
 
     # A zero at the final time is not a crossing. Allow for roundoff in
     # the elapsed time, also when integrating backwards to zero.
