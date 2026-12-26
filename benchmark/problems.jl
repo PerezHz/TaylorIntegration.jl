@@ -129,6 +129,14 @@ const PEND_T0 = 0.0
 const PEND_TF = 50 * 7.019250311844546   # ~ 50 periods
 const PEND_MAXSTEPS = 10_000
 
+# Root finding without crossings: xᵢ' = 1, xᵢ(0) = 1
+function bench_unit_rate!(dx, x, p, t)
+    for i in eachindex(x)
+        dx[i] = one(x[i])
+    end
+    return nothing
+end
+
 # Jet transport
 const JT_ORDER = 20
 const JT_TF = 100.0

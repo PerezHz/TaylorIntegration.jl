@@ -184,6 +184,43 @@ import Logging: Warn
     @test endpoints.xevents == xvSr
     @test endpoints.gresids == gvSr
 
+    # With no crossings, the storage for the events is independent of maxsteps.
+    short = [t0, Tend / 4]
+    few = taylorinteg(pendulum!, g, x0, short, _order, _abstol; maxsteps = 100)
+    many = taylorinteg(pendulum!, g, x0, short, _order, _abstol; maxsteps = 50_000)
+    @test isempty(few.xevents) && isempty(many.xevents)
+    @test Base.summarysize((few.tevents, few.xevents, few.gresids)) ==
+          Base.summarysize((many.tevents, many.xevents, many.gresids))
+
+    @testset "Initial and final times of different types" begin
+        trange = Real[t0, 0.0625, 0.5, 1]
+        opts = (maxstepsize = 0.125,)
+        cache = TaylorIntegration.init_cache(Val(false), trange, x0, 100, _order, pendulum!)
+        complete = taylorinteg!(pendulum!, g, x0, trange, _abstol, cache, nothing; opts...)
+        reference = taylorinteg(pendulum!, g, x0, trange, _order, _abstol; opts...)
+        @test complete.x == reference.x == taylorinteg(
+            pendulum!, g, x0, Float64.(trange), _order, _abstol; opts...).x
+
+        # Reject an inexact final time before writing to the cache.
+        @test_throws ArgumentError taylorinteg!(
+            pendulum!, g, -x0, Real[t0, 0.0625, 0.125, 1//3], _abstol, cache, nothing; opts...)
+        @test transpose(cache.xv) == complete.x
+
+        # Only the first two prescribed times are reached in one step.
+        stopped = (@test_logs (Warn, max_iters_reached()) taylorinteg!(
+            pendulum!, g, x0, trange, _abstol, cache, nothing; opts..., maxsteps = 1))
+        @test stopped.x[1:2, :] == complete.x[1:2, :]
+        @test all(isnan, stopped.x[3:end, :])
+
+        cache = TaylorIntegration.init_cache(Val(false), t0, x0, 100, _order, pendulum!)
+        step = taylorinteg!(Val(false), pendulum!, g, x0, t0, 1, _abstol, cache, nothing; opts...)
+        @test step.t[end] === 1.0
+        @test step.x[end, :] == complete.x[end, :]
+        @test_throws ArgumentError taylorinteg!(
+            Val(false), pendulum!, g, -x0, t0, 1//3, _abstol, cache, nothing; opts...)
+        @test cache.xv[:, 1] == x0
+    end
+
     #testing 0-th order root-finding + TaylorN jet transport
     solN = (@test_logs min_level = Logging.Warn taylorinteg(
         pendulum!,
@@ -202,6 +239,12 @@ import Logging: Warn
     @test norm(gvSN[:]) < 1E-15
     @test norm(tvSN() - tvr[2:end-1], Inf) < 1E-13
     @test norm(xvSN() - xvS, Inf) < 1E-14
+
+    # Keep all the Taylor coefficients when the arrays for the events grow.
+    endpointsN = taylorinteg(pendulum!, g, x0N, [t0, 3Tend], _order, _abstol; maxsteps = 1000)
+    @test endpointsN.tevents == tvSN
+    @test endpointsN.xevents == xvSN
+    @test endpointsN.gresids == gvSN
 
     #testing 0-th order root-finding + TaylorN jet transport + dense output
     solN = (@test_logs min_level = Logging.Warn taylorinteg(

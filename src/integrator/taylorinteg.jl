@@ -351,6 +351,20 @@ function _evaluate_step!(x::Vector, δt, dest)
     return dest
 end
 
+"""
+    _final_time(t0, tmax)
+
+Return `tmax` in the type of `t0` so that [`_exact_step`](@ref) uses the
+same type for both endpoints. Throw an `ArgumentError` if the conversion
+changes the integration interval.
+"""
+function _final_time(t0::T, tmax::Real) where {T<:Real}
+    tmax isa T && return tmax
+    tf = convert(T, tmax)
+    tf == tmax || throw(ArgumentError("The final time must be exactly representable as $T"))
+    return tf
+end
+
 # taylorinteg!
 function taylorinteg!(::Val{D}, f::F, q0, t0, tmax, abstol, cache, params; kwargs...) where {D,F}
     return taylorinteg!(_step_output(D), f, q0, t0, tmax, abstol, cache, params; kwargs...)
@@ -374,7 +388,7 @@ function taylorinteg!(
     f::F,
     q0::Union{U,Vector{U}},
     t0::T,
-    tmax::S,
+    tmax::Real,
     abstol::T,
     cache::AbstractTaylorIntegrationCache,
     params;
@@ -383,16 +397,10 @@ function taylorinteg!(
     minstepsize::T = zero(T),
     maxstepsize::T = T(Inf),
     copy_solution::Val = Val(true)
-) where {F,T<:Real,S<:Real,U<:Number}
-
-    # Use the same time type in _exact_step for both endpoints of trange.
-    if T !== S
-        tf = convert(T, tmax)
-        tf == tmax || throw(ArgumentError("The final time must be exactly representable as $T"))
-        tmax = tf
-    end
+) where {F,T<:Real,U<:Number}
 
     # Initial conditions
+    tmax = _final_time(t0, tmax)
     x0, sample = _working_state!(cache, output, q0)
     update_cache!(cache, t0, x0)
     init_output!(output, cache, t0, tmax, q0)
@@ -431,7 +439,7 @@ function taylorinteg!(
         end
     end
 
-    return build_solution(copy_solution, output, cache, nsteps)
+    return build_solution(copy_solution, output, cache, iter - 1)
 end
 
 @doc doc"""
@@ -452,6 +460,7 @@ step or `TaylorIntegration.NonDenseOutput()` to save only the times and states.
 The arguments `Val(true)` and `Val(false)` are also accepted, respectively.
 With a `trange`, the solution is evaluated only at the prescribed times.
 This uses `TaylorIntegration.TimeRangeOutput(trange)` internally. If the
+integration stops early, unsaved values are set to `NaN`. If the
 initial and final times are of different types, the final time must be
 exactly representable in the type of the initial time.
 

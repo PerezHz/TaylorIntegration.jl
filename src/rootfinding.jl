@@ -372,7 +372,7 @@ function taylorinteg!(
     g,
     q0::Array{U,1},
     t0::T,
-    tmax::T,
+    tmax::Real,
     abstol::T,
     cache::VectorCache,
     params;
@@ -389,6 +389,7 @@ function taylorinteg!(
     (; tv, xv, t, x, dx) = cache
 
     # Initial conditions
+    tmax = _final_time(t0, tmax)
     x0, sample = _working_state!(cache, output, q0)
     update_cache!(cache, t0, x0)
     init_output!(output, cache, t0, tmax, q0)
@@ -474,10 +475,10 @@ function taylorinteg(
     parse_eqs::Bool = true,
     eventorder::Int = 0,
     newtoniter::Int = 10,
-    nrabstol::T = eps(T),
-    reltol::T = zero(T),
-    minstepsize::T = zero(T),
-    maxstepsize::T = T(Inf)
+    nrabstol::T = eps(typeof(abstol)),
+    reltol::T = zero(abstol),
+    minstepsize::T = zero(abstol),
+    maxstepsize::T = oftype(abstol, Inf)
 ) where {T<:Real,U<:Number}
 
     @assert order ≥ eventorder "`eventorder` must be less than or equal to `order`"
@@ -519,10 +520,10 @@ function taylorinteg!(
     maxsteps::Int = 500,
     eventorder::Int = 0,
     newtoniter::Int = 10,
-    nrabstol::T = eps(T),
-    reltol::T = zero(T),
-    minstepsize::T = zero(T),
-    maxstepsize::T = T(Inf),
+    nrabstol::T = eps(typeof(abstol)),
+    reltol::T = zero(abstol),
+    minstepsize::T = zero(abstol),
+    maxstepsize::T = oftype(abstol, Inf),
     copy_solution::Val = Val(true)
 ) where {F,T<:Real,U<:Number}
 
@@ -530,7 +531,8 @@ function taylorinteg!(
 
     # Initial conditions
     output = TimeRangeOutput(trange)
-    t0, tmax = first(trange), last(trange)
+    t0 = first(trange)
+    tmax = _final_time(t0, last(trange))
     sign_tstep = copysign(1, tmax - t0)
     x0, sample = _working_state!(cache, output, q0)
     update_cache!(cache, t0, x0)
@@ -548,8 +550,7 @@ function taylorinteg!(
     g_dg_val = _stored_state(vcat(evaluate(g_tupl[2]), evaluate(g_tupl_old[2])))
     evalaux = zero(first(x_dx_val))
 
-    tvS = Array{U}(undef, maxsteps + 1)
-    # The number of crossings can exceed the number of prescribed times.
+    tvS = Vector{U}(undef, min(length(trange), maxsteps + 1))
     xvS = similar(xv, size(xv, 1), length(tvS))
     gvS = similar(tvS)
 
@@ -571,6 +572,13 @@ function taylorinteg!(
         iter, done = save_step!(output, cache, iter, t0, tnext, sign_tstep, x0, sample)
         done && break
         g_tupl = g(dx, x, params, t)
+        # The number of crossings can exceed the number of prescribed times.
+        if nevents > length(tvS)
+            n = min(2 * length(tvS), maxsteps + 1)
+            resize!(tvS, n)
+            resize!(gvS, n)
+            xvS = copyto!(similar(xv, size(xv, 1), n), xvS)
+        end
         nevents = findroot!(
             t,
             x,
@@ -604,5 +612,5 @@ function taylorinteg!(
         end
     end
 
-    return build_solution(copy_solution, trange, xv, tvS, xvS, gvS, nevents)
+    return build_solution(copy_solution, output, cache, iter - 1, tvS, xvS, gvS, nevents)
 end

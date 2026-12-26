@@ -120,13 +120,21 @@ end
 
 """
     build_solution(copy_solution::Val, output::AbstractStepOutput, cache, nsteps)
-    build_solution(copy_solution::Val, output::TimeRangeOutput, cache, nsteps)
+    build_solution(copy_solution::Val, output::TimeRangeOutput, cache, nsaved, events...)
 
 Build a [`TaylorSolution`](@ref) from the first `nsteps` stored values
 and, for dense output, the first `nsteps - 1` Taylor expansions.
-For `TimeRangeOutput(trange)`, use all the values stored in `cache.xv`.
+For `TimeRangeOutput(trange)`, set the values after the first `nsaved`
+prescribed times to `NaN` if the integration stopped early.
 """
 build_solution(copy_solution::Val, output::AbstractStepOutput, cache, nsteps) =
     build_solution(copy_solution, cache.tv, cache.xv, psol(output, cache), nsteps)
-build_solution(copy_solution::Val, output::TimeRangeOutput, cache, nsteps) =
-    build_solution(copy_solution, output.trange, cache.xv)
+
+function build_solution(copy_solution::Val, output::TimeRangeOutput, cache, nsaved, events...)
+    trange, xv = output.trange, cache.xv
+    if nsaved < length(trange)
+        # A previous integration may have reached more of the prescribed times.
+        fill!(selectdim(xv, ndims(xv), nsaved+1:length(trange)), NaN)
+    end
+    return build_solution(copy_solution, trange, xv, events...)
+end

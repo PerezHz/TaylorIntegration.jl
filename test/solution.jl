@@ -419,7 +419,9 @@ end
     @testset "Float64 initial conditions and Float32 times" begin
         unit_rate(x, p, t) = one(x)
         function unit_rate!(dx, x, p, t)
-            dx[1] = one(x[1])
+            for i in eachindex(x)
+                dx[i] = one(x[i])
+            end
             return nothing
         end
         for times in (Float32[0.1, 0.7], Float32[0.2, 0.8]), trange in (times, reverse(times))
@@ -431,6 +433,28 @@ end
                 step = taylorinteg(rhs, q0, t0, tmax, 6, 1f-8; parse_eqs = false)
                 @test step.t[end] === tmax
                 @test step.x[end] == sol.x[end]
+            end
+        end
+
+        # If integration stops early, unsaved values must be NaN even on cache reuse.
+        trange = Float32[0.1, 0.125, 0.15, 0.5, 0.7]
+        for (rhs, q0) in ((unit_rate, 0.0), (unit_rate!, [0.0, 1.0]))
+            cache = TI.init_cache(Val(false), trange, q0, 8, 6, rhs)
+            for (opts, msg, n) in (
+                ((maxsteps = 1,), r"Maximum number of integration steps", 3),
+                ((maxstepsize = 0f0,), r"The step-size is zero", 1),
+                ((maxstepsize = eps(first(trange)) / 2,), r"The step-size is below", 1),
+            )
+                fresh = @test_logs (Warn, msg) taylorinteg(
+                    rhs, q0 .+ 9, trange, 6, 1f-8; opts...)
+                @test all(isfinite, fresh.x[1:n, :])
+                @test all(isnan, fresh.x[n+1:end, :])
+                for copy_solution in (Val(true), Val(false))
+                    taylorinteg!(rhs, q0, trange, 1f-8, cache, nothing)
+                    sol = @test_logs (Warn, msg) taylorinteg!(
+                        rhs, q0 .+ 9, trange, 1f-8, cache, nothing; opts..., copy_solution)
+                    @test isequal(sol.x, fresh.x)
+                end
             end
         end
     end
