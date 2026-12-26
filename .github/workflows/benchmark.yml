@@ -54,12 +54,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Head of the pull request (or the selected ref, for a manual run)
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: target
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Base of the pull request (or the default branch, for a manual run)
           ref: ${{ github.event.pull_request.base.sha || github.event.repository.default_branch }}
