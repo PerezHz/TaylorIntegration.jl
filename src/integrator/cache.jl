@@ -31,17 +31,31 @@ end
 
 # VectorCache
 
-struct VectorCache{TV,XV,PSOL,XAUX,X0,T,X,DX,RV,PARSE_EQS} <: AbstractVectorCache
+"""
+    VectorCache(tv, xv, psol, xaux, t, x, dx, rv, parse_eqs)
+
+Initialize the cache for several dependent variables, allocating the auxiliary
+vector `x0` with the same element type and number of components as a column
+of `xv`.
+"""
+struct VectorCache{TV,XV,PSOL,XAUX,T,X,DX,RV,PARSE_EQS} <: AbstractVectorCache
     tv::TV
     xv::XV
     psol::PSOL
     xaux::XAUX
-    x0::X0
     t::T
     x::X
     dx::DX
     rv::RV
     parse_eqs::PARSE_EQS
+    x0::Vector
+end
+
+function (C::Type{<:VectorCache})(tv, xv, psol, xaux, t, x, dx, rv, parse_eqs)
+    # If the type parameters are given, convert xv before allocating x0.
+    xv = convert(fieldtype(C, :xv), xv)
+    x0 = Vector{eltype(xv)}(undef, size(xv, 1))
+    return C(tv, xv, psol, xaux, t, x, dx, rv, parse_eqs, x0)
 end
 
 # VectorTRangeCache
@@ -372,7 +386,6 @@ function init_cache(
         Array{U}(undef, dof, maxsteps + 1),
         init_psol(output, maxsteps, dof, x),
         Array{Taylor1{U}}(undef, dof),
-        similar(q0),
         t,
         x,
         dx,

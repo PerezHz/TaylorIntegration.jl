@@ -69,6 +69,19 @@ import Logging: Warn
         dense_cache_harmonic!,
         nothing,
     )
+    # VectorCache can be constructed with or without the nine type parameters.
+    args = (cache.tv, cache.xv, cache.psol, cache.xaux, cache.t, cache.x, cache.dx,
+            cache.rv, cache.parse_eqs)
+    C = TaylorIntegration.VectorCache{typeof.(args)...}
+    @test typeof(cache) === C
+    typed_cache = @inferred C(cache.tv, zeros(size(cache.xv)), args[3:end]...)
+    @test typeof(typed_cache) === C
+    @test typeof(typed_cache.x0) === typeof(q_cache)
+    cache = @inferred TaylorIntegration.VectorCache(args...)
+    @test typeof(cache) === C
+    x0, _ = @inferred TaylorIntegration._working_state!(cache, dense, q_cache)
+    @test x0 == q_cache
+    @test x0[1] !== q_cache[1]
     sol_cache1 = TaylorIntegration.taylorinteg!(
         Val(true),
         dense_cache_harmonic!,
@@ -80,6 +93,7 @@ import Logging: Warn
         nothing;
         maxsteps=100,
     )
+    @test x0 == sol_cache1.x[end, :]
     stored_cache_p = cache.psol[1, 1]
     sol_cache1_p = sol_cache1.p[1, 1]
     sol_cache1_p_snapshot = TaylorIntegration._stored_value(sol_cache1_p)
@@ -95,6 +109,8 @@ import Logging: Warn
         nothing;
         maxsteps=100,
     )
+    @test x0 == sol_cache2.x[end, :]
+    @test sol_cache1.x[1, :] == q_cache
     @test cache.psol[1, 1] === stored_cache_p
     @test sol_cache1.p[1, 1] == sol_cache1_p_snapshot
     @test sol_cache1.p[1, 1] !== cache.psol[1, 1]
