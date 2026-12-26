@@ -102,7 +102,7 @@ function save_step!(output::AbstractStepOutput, cache, iter, t0, tnext, sign_tst
     return iter + 1, false
 end
 
-function save_step!(output::TimeRangeOutput, cache, iter, t0, tnext, sign_tstep, x0, sample)
+@inline function save_step!(output::TimeRangeOutput, cache, iter, t0, tnext, sign_tstep, x0, sample)
     trange = output.trange
     # Use the next expansion for samples exactly at an interior step boundary.
     while sign_tstep * trange[iter] < sign_tstep * tnext
