@@ -190,6 +190,11 @@ import Logging: Warn
         )
         @test repeated.λ == zeros(5, 1)
         @test repeated.x == fill(2.0, 5, 1)
+        stopped = @test_logs (Warn, r"The step-size is zero") lyap_taylorinteg(
+            linear!, q0, [1.0, 1.0, 2.0], _order, _abstol, a; maxstepsize = 0.0,
+        )
+        @test isequal(vec(stopped.x), [1.0, 1.0, NaN])
+        @test isequal(vec(stopped.λ), [0.0, 0.0, NaN])
         @test sol.x[1, 1] == q0[1]
         @test sol.λ[end, 1] ≈ a
 

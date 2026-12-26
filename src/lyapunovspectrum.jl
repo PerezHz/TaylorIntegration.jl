@@ -26,15 +26,8 @@ end
 
 function build_solution(copy_solution::Val, output::TimeRangeOutput,
                         cache::LyapunovSpectrumTRangeCache, nsaved)
-    if nsaved == 1 && first(output.trange) == last(output.trange)
-        # No integration step is needed for a repeated initial time.
-        for iter in 2:length(output.trange)
-            _store_state!(cache, iter, cache.x0, zero(first(output.trange)))
-        end
-    else
-        _clear_unsaved!(cache.xv, nsaved)
-        _clear_unsaved!(cache.λ, nsaved)
-    end
+    _clear_unsaved!(cache.xv, output.trange, nsaved)
+    _clear_unsaved!(cache.λ, output.trange, nsaved)
     return build_solution(copy_solution, output.trange, cache.xv, cache.λ)
 end
 

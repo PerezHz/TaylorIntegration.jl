@@ -118,15 +118,22 @@ end
 end
 
 """
-    _clear_unsaved!(xv, nsaved)
+    _clear_unsaved!(xv, trange, nsaved)
 
-Set the entries after the first `nsaved` prescribed times to `NaN`.
+If no step was taken, save all occurrences of the initial time.
+Set the entries at the remaining unsaved times to `NaN`.
 A previous integration may have reached more of the prescribed times.
 """
-function _clear_unsaved!(xv, nsaved)
-    n = size(xv, ndims(xv))
-    if nsaved < n
-        fill!(selectdim(xv, ndims(xv), nsaved+1:n), NaN)
+function _clear_unsaved!(xv, trange, nsaved)
+    if nsaved == 1
+        q0 = xv isa AbstractVector ? xv[1] : view(xv, :, 1)
+        while nsaved < length(trange) && trange[nsaved+1] == first(trange)
+            nsaved += 1
+            _store_state!(xv, nsaved, q0)
+        end
+    end
+    if nsaved < length(trange)
+        fill!(selectdim(xv, ndims(xv), nsaved+1:length(trange)), NaN)
     end
     return nothing
 end
@@ -145,14 +152,6 @@ build_solution(copy_solution::Val, output::AbstractStepOutput, cache, nsteps) =
 
 function build_solution(copy_solution::Val, output::TimeRangeOutput, cache, nsaved, events...)
     trange, xv = output.trange, cache.xv
-    # The initial time may be repeated even if no step was taken.
-    if nsaved == 1
-        q0 = xv isa AbstractVector ? xv[1] : view(xv, :, 1)
-        while nsaved < length(trange) && trange[nsaved+1] == first(trange)
-            nsaved += 1
-            _store_state!(xv, nsaved, q0)
-        end
-    end
-    _clear_unsaved!(xv, nsaved)
+    _clear_unsaved!(xv, trange, nsaved)
     return build_solution(copy_solution, trange, xv, events...)
 end
