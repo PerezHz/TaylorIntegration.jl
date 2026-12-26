@@ -1,6 +1,8 @@
 # This file is part of the TaylorIntegration.jl package; MIT licensed
 
 """
+    build_solution(copy_solution, t, x, λ, nsteps)
+    build_solution(copy_solution, trange, x, λ)
     build_solution(copy_solution, output, cache::LyapunovSpectrumCache, nsteps)
     build_solution(copy_solution, output, cache::LyapunovSpectrumTRangeCache, nsaved)
 
@@ -9,11 +11,16 @@ For prescribed times, set the unsaved values of the trajectory and the
 Lyapunov spectrum to `NaN` if the integration stopped early.
 """
 function build_solution(copy_solution::Val, ::NonDenseOutput, cache::LyapunovSpectrumCache, nsteps)
+    return build_solution(copy_solution, cache.tv, cache.xv, cache.λ, nsteps)
+end
+
+function build_solution(copy_solution::Val, t::AbstractVector, x::Matrix{U},
+                        λ::Matrix{U}, nsteps::Int) where {U}
     return TaylorSolution(
-        solution_array(copy_solution, cache.tv, nsteps),
-        solution_array(copy_solution, cache.xv, nsteps),
+        solution_array(copy_solution, t, nsteps),
+        solution_array(copy_solution, x, nsteps),
         nothing, nothing, nothing, nothing,
-        solution_array(copy_solution, cache.λ, nsteps),
+        solution_array(copy_solution, λ, nsteps),
     )
 end
 
@@ -28,11 +35,16 @@ function build_solution(copy_solution::Val, output::TimeRangeOutput,
         _clear_unsaved!(cache.xv, nsaved)
         _clear_unsaved!(cache.λ, nsaved)
     end
+    return build_solution(copy_solution, output.trange, cache.xv, cache.λ)
+end
+
+function build_solution(copy_solution::Val, t::AbstractVector, x::Matrix{U},
+                        λ::Matrix{U}) where {U}
     return TaylorSolution(
-        solution_array(copy_solution, output.trange),
-        solution_array(copy_solution, transpose(cache.xv)),
+        solution_array(copy_solution, t),
+        solution_array(copy_solution, transpose(x)),
         nothing, nothing, nothing, nothing,
-        solution_array(copy_solution, transpose(cache.λ)),
+        solution_array(copy_solution, transpose(λ)),
     )
 end
 
@@ -224,94 +236,79 @@ function lyap_jetcoeffs!(
 end
 
 """
-    lyap_taylorstep!(::Val{V}, f!, t, x, dx, xaux, δx, dδx, jac, abstol, dvars, varsaux, params, rv[, jacobianfunc!])
+    taylorstep!(cache::AbstractLyapunovCache, f!, abstol, params[, reltol, minstepsize, maxstepsize];
+                jacobianfunc! = nothing)
 
-Similar to [`taylorstep!`](@ref) for the calculation of the Lyapunov spectrum.
-`jac` is the Taylor expansion (wrt the independent variable) of the
-linearization of the equations of motion, i.e, the Jacobian. `xaux`, `δx`, `dδx`,
-`varsaux` and `dvars` are auxiliary vectors, and `params` define the parameters
-of the ODEs. Optionally, the user may provide a
-Jacobian function `jacobianfunc!` to compute `jac`. Otherwise, `jac` is computed
-via automatic differentiation using `TaylorSeries.jl`.
+Compute the Taylor coefficients of the trajectory and the variational
+equations and return the positive step size for the integration. The
+Jacobian is computed by automatic differentiation unless `jacobianfunc!`
+is supplied. The method `lyap_taylorstep!` with `parse_eqs` as the first
+argument is deprecated. Use `taylorstep!(cache, f!, abstol, params; jacobianfunc!)`
+instead.
 
+Use the cache returned by [`init_cache_lyap`](@ref). If the Taylor expansions
+and auxiliary arrays are already available, `cache` may also be the named
+tuple `(; t, x, dx, xaux, δx, dδx, jac, dvars, varsaux, rv, parse_eqs)`.
 """
-function lyap_taylorstep!(
-    ::Val{V},
+function taylorstep!(
+    cache::Union{
+        AbstractLyapunovCache,
+        NamedTuple{(:t, :x, :dx, :xaux, :δx, :dδx, :jac, :dvars, :varsaux, :rv, :parse_eqs)},
+    },
     f!::F,
-    t::Taylor1{<:Union{T,Taylor1}},
-    x::Vector{Taylor1{U}},
-    dx::Vector{Taylor1{U}},
-    xaux::Vector{Taylor1{U}},
-    δx::Array{TaylorN{Taylor1{U}},1},
-    dδx::Array{TaylorN{Taylor1{U}},1},
-    jac::Array{Taylor1{U},2},
     abstol::T,
-    dvars::Vector{TaylorN{Taylor1{U}}},
-    varsaux::Array{Taylor1{U},3},
     params,
-    rv::RetAlloc{Taylor1{U}},
-    (jacobianfunc!) = nothing,
     reltol::T = zero(T),
     minstepsize::T = zero(T),
-    maxstepsize::T = T(Inf)
-) where {F,T<:Real,U<:Number,V}
-
-    # Dimensions of phase-space: dof
-    nx = length(x)
-    dof = length(δx)
-
-    # Compute the Taylor coefficients associated to trajectory
-    __jetcoeffs!(
-        Val(V),
-        f!,
-        t,
-        view(x, 1:dof),
-        view(dx, 1:dof),
-        view(xaux, 1:dof),
-        params,
-        rv,
-    )
-
-    # Compute stability matrix
-    stabilitymatrix!(f!, t, x, δx, dδx, jac, dvars, params, jacobianfunc!)
-
-    # Compute the Taylor coefficients associated to variational equations
-    lyap_jetcoeffs!(t, view(x, dof+1:nx), view(dx, dof+1:nx), jac, varsaux)
-
-    # Compute the step-size of the integration using `abstol`
-    δt = stepsize(view(x, 1:dof), abstol, reltol)
-    δt = clamp(δt, minstepsize, maxstepsize)
-
-    return δt
-end
-
-"""
-    taylorstep!(cache::LyapunovCache, f!, abstol, problem, reltol, minstepsize, maxstepsize)
-
-Compute the Taylor coefficients of the solution and the variational
-equations, and return the positive step size for the integration.
-"""
-function taylorstep!(cache::LyapunovCache, f!::F, abstol, problem, reltol,
-                     minstepsize, maxstepsize) where {F}
+    maxstepsize::T = T(Inf);
+    jacobianfunc! = nothing,
+    parse_eqs::Val = cache.parse_eqs,
+    rv = cache.rv,
+) where {F,T<:Real}
     (; t, x, dx, xaux, δx, dδx, jac, dvars, varsaux) = cache
-    (; params, jacobianfunc!, parse_eqs, rv) = problem
-    return lyap_taylorstep!(parse_eqs, f!, t, x, dx, xaux, δx, dδx, jac, abstol,
-                            dvars, varsaux, params, rv, jacobianfunc!, reltol,
-                            minstepsize, maxstepsize)
+    dof = length(δx)
+    if isnothing(jacobianfunc!) && !isassigned(dvars, 1)
+        _init_dvars!(dvars, x)
+    end
+
+    # Compute the Taylor coefficients associated to the trajectory
+    __jetcoeffs!(parse_eqs, f!, t, view(x, 1:dof), view(dx, 1:dof),
+                 view(xaux, 1:dof), params, rv)
+
+    # Compute the Jacobian and the Taylor coefficients of the variational equations
+    stabilitymatrix!(f!, t, x, δx, dδx, jac, dvars, params, jacobianfunc!)
+    lyap_jetcoeffs!(t, view(x, dof+1:length(x)), view(dx, dof+1:length(x)), jac, varsaux)
+
+    δt = stepsize(view(x, 1:dof), abstol, reltol)
+    return clamp(δt, minstepsize, maxstepsize)
 end
 
 """
-    _working_state!(cache::LyapunovCache, output, q0)
+    _init_dvars!(dvars, x)
+
+Initialize the first-order variations used by [`stabilitymatrix!`](@ref)
+to compute the Jacobian by automatic differentiation.
+"""
+function _init_dvars!(dvars, x::Vector{Taylor1{U}}) where {U}
+    @assert get_numvars() == length(dvars) "`length(q0)` must be equal to number of variables set by `TaylorN`"
+    for i in eachindex(dvars)
+        dvars[i] = one(x[1]) * TaylorN(Taylor1{U}, i, order = 1)
+    end
+    return nothing
+end
+
+"""
+    _working_state!(cache::AbstractLyapunovCache, output, q0)
 
 Initialize the trajectory at `q0` and the solution of the variational
 equations at the identity matrix. Set the initial exponents and the
 accumulated sums to zero, also when reusing the cache.
 """
-function _working_state!(cache::LyapunovCache, output, q0::Vector{U}) where {U}
-    if cache isa LyapunovSpectrumCache
-        output isa NonDenseOutput || throw(ArgumentError("Expected output at each step"))
-    else
-        output isa TimeRangeOutput || throw(ArgumentError("Expected a range of output times"))
+function _working_state!(cache::AbstractLyapunovCache, output, q0::Vector{U}) where {U}
+    if cache isa LyapunovSpectrumCache && !(output isa NonDenseOutput)
+        throw(ArgumentError("Expected output at each step"))
+    elseif cache isa LyapunovSpectrumTRangeCache && !(output isa TimeRangeOutput)
+        throw(ArgumentError("Expected a range of output times"))
     end
     (; jt, x0, λ, λtsum) = cache
     dof = length(λtsum)
@@ -321,18 +318,17 @@ function _working_state!(cache::LyapunovCache, output, q0::Vector{U}) where {U}
     copyto!(x0, dof + 1, jt, 1, length(jt))
     fill!(view(λ, :, 1), zero(U))
     fill!(λtsum, zero(U))
-    return x0, cache isa LyapunovSpectrumTRangeCache ? cache.q1 : nothing
+    return x0, output isa TimeRangeOutput ? cache.q1 : nothing
 end
 
 """
-    modifiedGS!(cache::LyapunovCache, x0)
+    modifiedGS!(cache::AbstractLyapunovCache)
 
 Apply the modified Gram-Schmidt procedure to the solution of the
-variational equations stored after the trajectory in `x0`.
+variational equations stored in `cache.jt`.
 """
-function modifiedGS!(cache::LyapunovCache, x0)
+function modifiedGS!(cache::AbstractLyapunovCache)
     (; jt, QH, RH, aⱼ, qᵢ, vⱼ) = cache
-    copyto!(jt, 1, x0, size(jt, 1) + 1, length(jt))
     return modifiedGS!(jt, QH, RH, aⱼ, qᵢ, vⱼ)
 end
 
@@ -343,9 +339,10 @@ Accumulate the logarithms of the diagonal entries of `RH` once per
 integration step. Use the columns of `QH` as the initial conditions of
 the variational equations for the next step.
 """
-function lyap_step!(cache, x0)
-    (; λtsum, QH, RH) = cache
-    modifiedGS!(cache, x0)
+function lyap_step!(cache::AbstractLyapunovCache, x0)
+    (; λtsum, jt, QH, RH) = cache
+    copyto!(jt, 1, x0, length(λtsum) + 1, length(jt))
+    modifiedGS!(cache)
     for i in eachindex(λtsum)
         λtsum[i] += log(RH[i, i])
     end
@@ -354,12 +351,12 @@ function lyap_step!(cache, x0)
 end
 
 """
-    _store_state!(cache::LyapunovCache, iter, x0, tspan)
+    _store_state!(cache::AbstractLyapunovCache, iter, x0, tspan)
 
 Save the trajectory and the Lyapunov spectrum after an integration
 time `tspan`. The initial values of the exponents are zero.
 """
-function _store_state!(cache::LyapunovCache, iter, x0, tspan)
+function _store_state!(cache::AbstractLyapunovCache, iter, x0, tspan)
     (; xv, λ, λtsum) = cache
     for i in eachindex(λtsum)
         xv[i, iter] = x0[i]
@@ -369,7 +366,7 @@ function _store_state!(cache::LyapunovCache, iter, x0, tspan)
 end
 
 """
-    save_step!(output, cache::LyapunovCache, iter, t0, tnext, sign_tstep, x0, sample)
+    save_step!(output, cache::AbstractLyapunovCache, iter, t0, tnext, sign_tstep, x0, sample)
 
 Save the trajectory and the Lyapunov spectrum at the end of each step
 or at the times specified by `trange`. For times within a step, evaluate
@@ -386,12 +383,17 @@ end
 
 function save_step!(output::TimeRangeOutput, cache::LyapunovSpectrumTRangeCache, iter,
                     t0, tnext, sign_tstep, x0, sample)
-    (; xv, λ, λtsum, RH) = cache
+    (; xv, λ, λtsum, RH, jt, x) = cache
+    dof = length(λtsum)
     trange = output.trange
     while sign_tstep * trange[iter] < sign_tstep * tnext
         tspan = trange[iter] - first(trange)
-        _evaluate_step!(cache.x, trange[iter] - t0, sample)
-        modifiedGS!(cache, sample)
+        δt = trange[iter] - t0
+        evaluate!(view(x, 1:dof), δt, sample)
+        for j in eachindex(jt)
+            jt[j] = evaluate(x[dof+j], δt)
+        end
+        modifiedGS!(cache)
         for i in eachindex(λtsum)
             xv[i, iter] = sample[i]
             λ[i, iter] = iszero(tspan) ? zero(tspan) : (λtsum[i] + log(RH[i, i])) / tspan
@@ -500,20 +502,16 @@ function lyap_taylorinteg!(
     tmax::T,
     abstol::T,
     rv::RetAlloc{Taylor1{U}},
-    cache::LyapunovCache,
+    cache::AbstractLyapunovCache,
     params,
     jacobianfunc!::J;
     output::AbstractOutput = NonDenseOutput(),
     parse_eqs::Val = cache.parse_eqs,
     kwargs...
 ) where {F,T<:Real,U<:Number,J}
-    if isnothing(jacobianfunc!)
-        @assert get_numvars() == length(q0) "`length(q0)` must be equal to number of variables set by `TaylorN`"
-        for ind in eachindex(q0)
-            cache.dvars[ind] = one(cache.x[1]) * TaylorN(Taylor1{U}, ind, order = 1)
-        end
-    end
-    problem = (; params, jacobianfunc!, parse_eqs, rv)
-    return taylorinteg!(output, f!, q0, t0, tmax, abstol, cache, problem;
-                        copy_solution = Val(false), kwargs...)
+    isnothing(jacobianfunc!) && _init_dvars!(cache.dvars, cache.x)
+    # Pass the Jacobian function and the caller's auxiliary variables to taylorstep!.
+    step_kwargs = (; jacobianfunc!, parse_eqs, rv)
+    return taylorinteg!(output, f!, q0, t0, tmax, abstol, cache, params;
+                        step_kwargs, copy_solution = Val(false), kwargs...)
 end

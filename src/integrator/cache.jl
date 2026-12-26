@@ -87,6 +87,9 @@ struct VectorTRangeCache{TV,XV,PSOL,XAUX,X0,X1,T,X,DX,RV,PARSE_EQS} <: AbstractV
     parse_eqs::PARSE_EQS
 end
 
+"""Abstract type for the integration caches of [`lyap_taylorinteg`](@ref)."""
+abstract type AbstractLyapunovCache <: AbstractVectorCache end
+
 # LyapunovSpectrumCache
 
 struct LyapunovSpectrumCache{
@@ -113,7 +116,7 @@ struct LyapunovSpectrumCache{
     DVARS,
     RV,
     PARSE_EQS,
-} <: AbstractVectorCache
+} <: AbstractLyapunovCache
     tv::TV
     xv::XV
     psol::PSOL
@@ -166,7 +169,7 @@ struct LyapunovSpectrumTRangeCache{
     DVARS,
     RV,
     PARSE_EQS,
-} <: AbstractVectorCache
+} <: AbstractLyapunovCache
     tv::TV
     xv::XV
     psol::PSOL
@@ -448,8 +451,6 @@ function init_cache(
     )
 end
 
-const LyapunovCache = Union{LyapunovSpectrumCache,LyapunovSpectrumTRangeCache}
-
 """
     init_cache_lyap(t0, q0, maxsteps, order, f!, params[=nothing]; parse_eqs=true)
     init_cache_lyap(trange, q0, maxsteps, order, f!, params[=nothing]; parse_eqs=true)
@@ -459,14 +460,14 @@ Taylor expansions correspond to the trajectory and the remaining ones to
 the solution of the variational equations.
 """
 function init_cache_lyap(
-    times::Union{T,AbstractVector{T}},
+    times,
     q0::Vector{U},
     maxsteps::Int,
     order::Int,
     f!,
     params = nothing;
     parse_eqs::Bool = true,
-) where {U,T<:Real}
+) where {U}
     # Initialize the vector of Taylor1 expansions
     dof = length(q0)
     jt = [i == j ? one(q0[i]) : zero(q0[i]) for i in eachindex(q0), j in eachindex(q0)]
@@ -477,7 +478,7 @@ function init_cache_lyap(
         _determine_parsing!(parse_eqs, f!, t, view(x, 1:dof), view(dx, 1:dof), params)
 
     # The trajectory and the Lyapunov spectrum are saved at the same times.
-    tv = times isa AbstractVector ? times : Vector{T}(undef, maxsteps + 1)
+    tv = times isa AbstractVector ? times : Vector{typeof(t0)}(undef, maxsteps + 1)
     xv = Matrix{U}(undef, dof, length(tv))
     jac = [zero(x[1]) for _ in 1:dof, _ in 1:dof]
     aux = (
@@ -501,7 +502,10 @@ function init_cache_lyap(
         _parse_eqs_val(parse_eqs),
     )
     if times isa AbstractVector
-        return LyapunovSpectrumTRangeCache(tv, xv, nothing, similar(x), x0, similar(x0), aux...)
+        cache = LyapunovSpectrumTRangeCache(tv, xv, nothing, similar(x), x0, similar(q0), aux...)
+        fill!(cache.xv, U(NaN))
+        fill!(cache.λ, U(NaN))
+        return cache
     end
     return LyapunovSpectrumCache(tv, xv, nothing, similar(x), x0, aux...)
 end

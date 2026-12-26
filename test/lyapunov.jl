@@ -133,7 +133,7 @@ import Logging: Warn
     end
 
     @testset "Test Lyapunov spectrum integrator: linear equation" begin
-        function linear!(dx, x, a, t)
+        @taylorize function linear!(dx, x, a, t)
             dx[1] = a * x[1]
             nothing
         end
@@ -193,18 +193,55 @@ import Logging: Warn
         @test sol.x[1, 1] == q0[1]
         @test sol.λ[end, 1] ≈ a
 
+        @testset "Test `taylorstep!` for the Lyapunov spectrum" begin
+            local TI = TaylorIntegration
+            @test TI.AbstractLyapunovCache <: TI.AbstractVectorCache
+            for times in (1.0, trange), parse_eqs in (false, true)
+                cache = TI.init_cache_lyap(times, q0, 8, _order, linear!, a; parse_eqs)
+                reference = TI.init_cache_lyap(times, q0, 8, _order, linear!, a; parse_eqs)
+                @test cache isa TI.AbstractLyapunovCache
+                @test cache.parse_eqs === Val(parse_eqs)
+                (; t, x, dx, xaux, δx, dδx, jac, dvars, varsaux, rv) = cache
+                # The previous positional method required initialized variations.
+                cache.dvars[1] = one(t) * TaylorN(Taylor1{Float64}, 1, order = 1)
+                # The Jacobian function, relative tolerance and step size bounds are optional.
+                for opts in ((), (linear_jac!,), (linear_jac!, _reltol),
+                             (linear_jac!, _reltol, 50.0), (linear_jac!, 0.0, 0.0, 0.5))
+                    if isempty(opts)
+                        expected = @inferred TI.taylorstep!(reference, linear!, _abstol, a)
+                    else
+                        expected = @inferred TI.taylorstep!(
+                            reference, linear!, _abstol, a, Base.tail(opts)...; jacobianfunc! = first(opts),
+                        )
+                    end
+                    @test_deprecated r"lyap_taylorstep!.*deprecated.*taylorstep!"s begin
+                        δt = @inferred TI.lyap_taylorstep!(
+                            cache.parse_eqs, linear!, t, x, dx, xaux, δx, dδx, jac, _abstol,
+                            dvars, varsaux, a, rv, opts...,
+                        )
+                        @test δt == expected
+                        @test x == reference.x
+                        @test dx == reference.dx
+                        @test jac == reference.jac
+                    end
+                    length(opts) == 3 && @test expected == 50.0
+                    length(opts) == 4 && @test expected == 0.5
+                end
+                @test reference.x[2](0.5) ≈ exp(a * 0.5)
+                @test TI.taylorstep!(reference, linear!, _abstol, a, 0.0, 0.0, 0.5) == 0.5
+                if times isa AbstractVector
+                    @test length(cache.q1) == length(q0)
+                    @test all(isnan, cache.xv)
+                    @test all(isnan, cache.λ)
+                end
+            end
+        end
+
         # Reuse the cache with different initial conditions
         for times in ((1.0, 2.0), (trange,))
             cache = TaylorIntegration.init_cache_lyap(first(times), q0, 8, _order, linear!, a)
-            (; parse_eqs, rv, t, x, dx, xaux, δx, dδx, jac, dvars, varsaux) = cache
-            δt = TaylorIntegration.lyap_taylorstep!(
-                parse_eqs, linear!, t, x, dx, xaux, δx, dδx, jac, _abstol,
-                dvars, varsaux, a, rv, linear_jac!, 0.0, 0.0, 0.5,
-            )
-            @test δt == 0.5
-            @test x[2](δt) ≈ exp(a * δt)
-
-            sol = TaylorIntegration.lyap_taylorinteg!(
+            (; parse_eqs, rv) = cache
+            sol = @test_logs min_level = Logging.Warn TaylorIntegration.lyap_taylorinteg!(
                 linear!, q0, times..., _abstol, rv, cache, a, linear_jac!;
                 parse_eqs, maxstepsize = 0.5,
             )

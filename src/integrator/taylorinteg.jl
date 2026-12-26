@@ -402,7 +402,8 @@ function taylorinteg!(
     minstepsize::T = zero(T),
     maxstepsize::T = T(Inf),
     copy_solution::Val = Val(true),
-    events = nothing
+    events = nothing,
+    step_kwargs::NamedTuple = (;)
 ) where {F,T<:Real,U<:Number}
 
     # Initial conditions
@@ -417,7 +418,8 @@ function taylorinteg!(
     iter = 2 # next index in cache.xv
     previous = nothing
     while sign_tstep * t0 < sign_tstep * tmax
-        δt = taylorstep!(cache, f, abstol, params, reltol, minstepsize, maxstepsize)
+        δt = taylorstep!(cache, f, abstol, params, reltol, minstepsize, maxstepsize;
+                         step_kwargs...)
         if iszero(δt)
             @warn("""The step-size is zero; aborting integration.""")
             break

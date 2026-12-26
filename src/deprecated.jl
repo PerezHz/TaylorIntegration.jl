@@ -6,7 +6,7 @@ Base.@deprecate(
     taylorstep!(
         parse_eqs::Val,
         f::F,
-        t::Taylor1{T},
+        t::Taylor1{<:Union{T,Taylor1}},
         x::Taylor1{U},
         abstol::T,
         params,
@@ -22,7 +22,7 @@ Base.@deprecate(
     taylorstep!(
         parse_eqs::Val,
         f!::F,
-        t::Taylor1{T},
+        t::Taylor1{<:Union{T,Taylor1}},
         x::Vector{Taylor1{U}},
         dx::Vector{Taylor1{U}},
         xaux::Vector{Taylor1{U}},
@@ -35,6 +35,44 @@ Base.@deprecate(
     ) where {F,T<:Real,U<:Number},
     taylorstep!((; t, x, dx, xaux, rv, parse_eqs), f!, abstol, params, reltol,
                 minstepsize, maxstepsize),
+    false,
+)
+
+Base.@deprecate(
+    lyap_taylorstep!(
+        parse_eqs::Val,
+        f!::F,
+        t::Taylor1{<:Union{T,Taylor1}},
+        x::Vector{Taylor1{U}},
+        dx::Vector{Taylor1{U}},
+        xaux::Vector{Taylor1{U}},
+        δx::Array{TaylorN{Taylor1{U}},1},
+        dδx::Array{TaylorN{Taylor1{U}},1},
+        jac::Array{Taylor1{U},2},
+        abstol::T,
+        dvars::Vector{TaylorN{Taylor1{U}}},
+        varsaux::Array{Taylor1{U},3},
+        params,
+        rv::RetAlloc{Taylor1{U}},
+        jacobianfunc! = nothing,
+        reltol::T = zero(T),
+        minstepsize::T = zero(T),
+        maxstepsize::T = T(Inf)
+    ) where {F,T<:Real,U<:Number},
+    taylorstep!((; t, x, dx, xaux, δx, dδx, jac, dvars, varsaux, rv, parse_eqs),
+                f!, abstol, params, reltol, minstepsize, maxstepsize; jacobianfunc!),
+    false,
+)
+
+# Lyapunov spectrum
+Base.@deprecate(
+    build_lyap_solution(t::AbstractVector, x::Matrix{U}, λ::Matrix{U}, nsteps::Int) where {U},
+    build_solution(Val(false), t, x, λ, nsteps),
+    false,
+)
+Base.@deprecate(
+    build_lyap_solution(t::AbstractVector, x::Matrix{U}, λ::Matrix{U}) where {U},
+    build_solution(Val(false), t, x, λ),
     false,
 )
 

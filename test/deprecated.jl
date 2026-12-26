@@ -3,6 +3,25 @@
 using TaylorIntegration
 using Test
 
+@testset "Deprecated Lyapunov solution builders" begin
+    local TI = TaylorIntegration
+    t = [0.0, 0.5, 1.0]
+    x = [1.0 2.0 3.0; 4.0 5.0 6.0]
+    λ = x .- 1
+    for opts in ((), (2,))
+        n = isempty(opts) ? length(t) : only(opts)
+        @test_deprecated r"build_lyap_solution.*deprecated.*build_solution"s begin
+            sol = @inferred TI.build_lyap_solution(t, x, λ, opts...)
+            @test sol.t == t[1:n]
+            @test sol.x == transpose(x[:, 1:n])
+            @test sol.λ == transpose(λ[:, 1:n])
+            @test Base.mightalias(sol.t, t)
+            @test Base.mightalias(sol.x, x)
+            @test Base.mightalias(sol.λ, λ)
+        end
+    end
+end
+
 @testset "Deprecated integration methods" begin
     local TI = TaylorIntegration
     @taylorize step_scalar(x, p, t) = p * x
