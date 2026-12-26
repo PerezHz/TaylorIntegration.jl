@@ -1,17 +1,6 @@
-### `build_solution` method for root-finding
+# This file is part of the TaylorIntegration.jl package; MIT licensed
 
-"""
-    _stored_event_tuple(g_tupl::Tuple{Bool,<:Taylor1})
-
-Return an event tuple whose polynomial component is independent of `g_tupl`.
-This keeps root-finding state snapshots from aliasing the mutable Taylor
-polynomials used by the integration cache.
-
-The Boolean crossing-direction flag is immutable and is reused directly. The
-Taylor polynomial residual is copied through [`_stored_value`](@ref).
-"""
-@inline _stored_event_tuple(g_tupl::Tuple{Bool,<:Taylor1}) =
-    (g_tupl[1], _stored_value(g_tupl[2]))
+### `build_solution` methods for root-finding
 
 @doc doc"""
     build_solution(t, x, p, tevents, xevents, gresids, nsteps, nevents)
@@ -110,27 +99,56 @@ build_solution(
 
 
 """
-    surfacecrossing(g_old, g_now, eventorder::Int)
+    RootFindingCache(g, q0, t0, n, eventorder, newtoniter, nrabstol)
 
-Detect if the solution crossed a root of event function `g`. `g_old` represents
-the last-before-current value of event function `g`, and `g_now` represents the
-current one; these are `Tuple{Bool,Taylor1{T}}`s. `eventorder` is the order of the derivative
-of the event function `g` whose root we are trying to find. Returns `true` if
-the constant terms of `g_old[2]` and `g_now[2]` have different signs (i.e.,
-if one is positive and the other
-one is negative). Otherwise, if `g_old[2]` and `g_now[2]` have the same sign or if
-the first component of either of them is `false`, then it returns `false`.
+Allocate the auxiliary arrays for the Newton-Raphson process and storage
+for `n` crossings of the surface defined by `g`. The first component of
+`g_old` indicates whether to look for a crossing in the previous step.
+The second component is the coefficient of order `eventorder` of `g`.
 """
-function surfacecrossing(
-    g_old::Tuple{Bool,Taylor1{T}},
-    g_now::Tuple{Bool,Taylor1{T}},
-    eventorder::Int,
-) where {T<:Number}
-    (g_old[1] && g_now[1]) || return false
-    g_product = constant_term(g_old[2][eventorder]) * constant_term(g_now[2][eventorder])
-    return g_product < zero(g_product)
+mutable struct RootFindingCache{G,T,U}
+    g::G
+    eventorder::Int
+    newtoniter::Int
+    nrabstol::T
+    g_old::Tuple{Bool,U}
+    tstart::T
+    δt_old::T
+    g_dg::Vector{Taylor1{U}}
+    g_dg_val::Vector{U}
+    x_val::Vector{U}
+    evalaux::U
+    tvS::Vector{U}
+    xvS::Matrix{U}
+    gvS::Vector{U}
+    nevents::Int
 end
 
+function RootFindingCache(g::G, q0::Vector{U}, t0, n, eventorder, newtoniter, nrabstol) where {G,U}
+    z = zero(first(q0))
+    return RootFindingCache(g, eventorder, newtoniter, nrabstol, (false, z), t0, zero(t0),
+        Vector{Taylor1{U}}(undef, 2), [zero(z), zero(z)], zero(q0), zero(z),
+        similar(q0, n), similar(q0, length(q0), n), similar(q0, n), 1)
+end
+
+"""
+    build_solution(copy_solution, output, cache, nsteps, events)
+
+Build a [`TaylorSolution`](@ref) with the times, states and residuals at
+the crossings found during the integration.
+"""
+function build_solution(copy_solution::Val, output::AbstractStepOutput, cache, nsteps,
+                        events::RootFindingCache)
+    (; tvS, xvS, gvS, nevents) = events
+    return build_solution(copy_solution, cache.tv, cache.xv, psol(output, cache),
+                          tvS, xvS, gvS, nsteps, nevents)
+end
+
+function build_solution(copy_solution::Val, output::TimeRangeOutput, cache, nsaved,
+                        events::RootFindingCache)
+    (; tvS, xvS, gvS, nevents) = events
+    return build_solution(copy_solution, output, cache, nsaved, tvS, xvS, gvS, nevents)
+end
 
 """
     nrconvergencecriterion(g_val, nrabstol::T, nriter::Int, newtoniter::Int) where {T<:Real}
@@ -166,93 +184,128 @@ nrconvergencecriterion(
 end
 
 """
-    findroot!(t, x, dx, g_tupl_old, g_tupl, eventorder, tvS, xvS, gvS,
-        t0, δt_old, x_dx, x_dx_val, g_dg, g_dg_val, evalaux, nrabstol,
-        newtoniter, nevents) -> nevents
+    _shifted_polynomial(a, δt)
 
-Internal root-finding subroutine, based on Newton-Raphson process. If there is
-a crossing, then the crossing data is stored in `tvS`, `xvS` and `gvS` and
-`nevents`, the number of events/crossings, is updated. Here
-`t` is a `Taylor1` polynomial which represents the independent
-variable; `x` is an array of `Taylor1` variables which represent the vector of
-dependent variables; `dx` is an array of `Taylor1` variables which represent the
-LHS of the ODE; `g_tupl_old` is the last-before-current value returned by event function
-`g` and `g_tupl` is the current one; `eventorder` is
-the order of the derivative of `g` whose roots the user is interested in finding;
-`tvS` stores the surface-crossing instants; `xvS` stores the value of the
-solution at each of the crossings; `gvS` stores the values of the event function
-`g` (or its `eventorder`-th derivative) at each of the crossings; `t0` is the
-current time; `δt_old` is the last time-step size; `x_dx`, `x_dx_val`, `g_dg`,
-`g_dg_val` are auxiliary variables; `evalaux` is a pre-allocated auxiliary for
-series-valued evaluation; `nrabstol` is the Newton-Raphson process tolerance;
-`newtoniter` is the maximum allowed number of Newton-Raphson iteration;
-`nevents` is the current number of detected events/crossings.
+Expand `a` about `δt` by Horner's rule. This is used to evaluate the
+event function at the end of the last step without evaluating the
+equations of motion again.
 """
-function findroot!(
-    t,
-    x,
-    dx,
-    g_tupl_old,
-    g_tupl,
-    eventorder,
-    tvS,
-    xvS,
-    gvS,
-    t0,
-    δt_old,
-    x_dx,
-    x_dx_val,
-    g_dg,
-    g_dg_val,
-    evalaux,
-    nrabstol,
-    newtoniter,
-    nevents,
-)
-
-    if surfacecrossing(g_tupl_old, g_tupl, eventorder)
-        #auxiliary variables
-        g_val = g_tupl[2]
-        g_val_old = g_tupl_old[2]
-        nriter = 1
-        dof = length(x)
-
-        #first guess: linear interpolation
-        slope = (g_val[eventorder] - g_val_old[eventorder]) / δt_old
-        dt_li = -(g_val[eventorder] / slope)
-
-        x_dx[1:dof] = x
-        x_dx[dof+1:2dof] = dx
-        g_dg[1] = derivative(g_val, eventorder)
-        g_dg[2] = derivative(g_dg[1])
-
-        #Newton-Raphson iterations
-        dt_nr = dt_li
-        _evaluate_root!(g_dg, dt_nr, g_dg_val, evalaux)
-
-        while nrconvergencecriterion(g_dg_val[1], nrabstol, nriter, newtoniter)
-            dt_nr = dt_nr - g_dg_val[1] / g_dg_val[2]
-            _evaluate_root!(g_dg, dt_nr, g_dg_val, evalaux)
-            nriter += 1
-        end
-        nriter == newtoniter + 1 && @warn("""
-          Newton-Raphson did not converge for prescribed tolerance and maximum allowed iterations.
-          """)
-        _evaluate_root!(x_dx, dt_nr, x_dx_val, evalaux)
-
-        tvS[nevents] = t0 + dt_nr
-        _store_state!(xvS, nevents, view(x_dx_val, 1:dof))
-        gvS[nevents] = _stored_value(g_dg_val[1])
-
-        nevents += 1
+function _shifted_polynomial(a, δt)
+    b = _stored_value(a)
+    for j in 1:order(b), k in order(b):-1:j
+        b[k-1] += δt * b[k]
     end
-
-    return nevents
+    return b
 end
 
 """
-    taylorinteg(f, g, x0, t0, tmax, order, abstol, params[=nothing]; kwargs... )
-    taylorinteg(f, g, x0, t0, tmax, order, abstol, params[=nothing]; kwargs... )
+    findroot!(events, cache, params, t0, δt, laststep)
+
+Look for a sign change of the derivative of order `eventorder` of the
+event function in the step ending at `t0`. Both values of the first
+component of the event function must be `true`. Use the Taylor expansion
+about `t0` for the Newton-Raphson process.
+"""
+function findroot!(events::RootFindingCache{G,T,U}, cache, params, t0, δt, laststep) where {G,T,U}
+    (; g, eventorder, g_old, δt_old) = events
+    flag, g_val = g(cache.dx, cache.x, params, cache.t)
+    if !flag
+        events.g_old = (false, g_old[2])
+        return nothing
+    end
+
+    # An event depending only on time need not have the same coefficients as x.
+    if !(g_val isa Taylor1{U})
+        g_val = Taylor1(U[c + zero(first(cache.x)[0]) for c in g_val.coeffs], order(g_val))
+    end
+    coeff = g_val[eventorder]
+    if g_old[1] && constant_term(g_old[2]) * constant_term(coeff) < 0
+        findroot!(events, cache.x, g_val, t0, g_old[2], -δt_old, false)
+    end
+
+    if laststep
+        # There is no next expansion at the final time. Check the sign
+        # before evaluating the first component of g at the other endpoint.
+        p = iszero(eventorder) ? g_val : derivative(g_val, eventorder)
+        g_end = evaluate(p, δt)
+        if constant_term(p[0]) * constant_term(g_end) < 0
+            x = _shifted_polynomial.(cache.x, δt)
+            dx = _shifted_polynomial.(cache.dx, δt)
+            if first(g(dx, x, params, cache.t + δt))
+                findroot!(events, cache.x, p, t0, g_end, δt, true)
+            end
+        end
+    else
+        # The coefficients of g may be those of x or dx, which are reused.
+        events.g_old = (true, _copy_value!(g_old[2], coeff))
+        events.δt_old = δt
+    end
+    return nothing
+end
+
+"""
+    findroot!(events, x, g_val, t0, other, δt, laststep)
+
+Refine the estimate of a crossing between `t0` and `t0 + δt` and store
+the time, the value of the solution and the residual at the crossing.
+"""
+function findroot!(events::RootFindingCache, x, g_val, t0, other, δt, laststep)
+    (; eventorder, g_dg, g_dg_val, x_val, evalaux, nrabstol, newtoniter, nevents) = events
+    # For the last step g_val is already the derivative of order eventorder.
+    # Use linear interpolation for the first guess.
+    coeff = laststep ? g_val[0] : g_val[eventorder]
+    slope = (other - coeff) / δt
+    dt_nr = -coeff / slope
+    g_dg[1] = laststep ? g_val : derivative(g_val, eventorder)
+    g_dg[2] = derivative(g_dg[1])
+
+    # Newton-Raphson iterations
+    nriter = 1
+    lo, hi = minmax(zero(δt), δt)
+    _evaluate_root!(g_dg, dt_nr, g_dg_val, evalaux)
+    while nrconvergencecriterion(g_dg_val[1], nrabstol, nriter, newtoniter)
+        # Bisect the interval if the Newton iterate leaves it.
+        same_sign = constant_term(g_dg_val[1]) * constant_term(coeff) > 0
+        if same_sign == (δt > 0)
+            lo = constant_term(dt_nr)
+        else
+            hi = constant_term(dt_nr)
+        end
+        dt_nr = dt_nr - g_dg_val[1] / g_dg_val[2]
+        if !(lo <= constant_term(dt_nr) <= hi)
+            dt_nr = (lo + hi) / 2 + zero(dt_nr)
+        end
+        _evaluate_root!(g_dg, dt_nr, g_dg_val, evalaux)
+        nriter += 1
+    end
+    nriter == newtoniter + 1 && @warn("""
+      Newton-Raphson did not converge for prescribed tolerance and maximum allowed iterations.
+      """)
+
+    # A zero at the final time is not a crossing. Allow for roundoff in
+    # the elapsed time, also when integrating backwards to zero.
+    tevent = t0 + dt_nr
+    tf = t0 + δt
+    if laststep && abs(constant_term(tevent) - tf) <= eps(abs(tf - events.tstart))
+        return nothing
+    end
+
+    # The number of crossings can exceed the number of prescribed times.
+    if nevents > length(events.tvS)
+        n = 2 * length(events.tvS)
+        resize!(events.tvS, n)
+        resize!(events.gvS, n)
+        events.xvS = copyto!(similar(events.xvS, length(x), n), events.xvS)
+    end
+    _evaluate_root!(x, dt_nr, x_val, evalaux)
+    events.tvS[nevents] = tevent
+    _store_state!(events.xvS, nevents, x_val)
+    events.gvS[nevents] = _stored_value(g_dg_val[1])
+    events.nevents += 1
+    return nothing
+end
+
+"""
     taylorinteg(f, g, x0, t0, tmax, order, abstol, params[=nothing]; kwargs... )
     taylorinteg(f, g, x0, trange, order, abstol, params[=nothing]; kwargs... )
 
@@ -268,7 +321,11 @@ called with the `eventorder=n` keyword argument, `taylorinteg` searches for the
 roots of the `n`-th derivative of `cond2`, which is computed via automatic
 differentiation.
 
-The current keyword argument are:
+A crossing requires a change of sign and `cond1` must be `true` at both
+ends of the step. At most one crossing per step is detected. Decrease
+`maxstepsize` if several crossings may occur within a step.
+
+The keyword arguments are:
 - `maxsteps[=500]`: maximum number of integration steps.
 - `parse_eqs[=true]`: use the specialized method of `jetcoeffs!` created
     with [`@taylorize`](@ref).
@@ -367,100 +424,25 @@ function taylorinteg!(::Val{D}, f!::F, g, q0, t0, tmax, abstol, cache, params; k
 end
 
 function taylorinteg!(
-    output::AbstractStepOutput,
+    output::AbstractOutput,
     f!::F,
-    g,
-    q0::Array{U,1},
+    g::G,
+    q0::Vector{U},
     t0::T,
     tmax::Real,
     abstol::T,
-    cache::VectorCache,
+    cache::Union{VectorCache,VectorTRangeCache},
     params;
     maxsteps::Int = 500,
     eventorder::Int = 0,
     newtoniter::Int = 10,
     nrabstol::T = eps(T),
-    reltol::T = zero(T),
-    minstepsize::T = zero(T),
-    maxstepsize::T = T(Inf),
-    copy_solution::Val = Val(true)
-) where {F,T<:Real,U<:Number}
-
-    (; tv, xv, t, x, dx) = cache
-
-    # Initial conditions
-    tmax = _final_time(t0, tmax)
-    x0, sample = _working_state!(cache, output, q0)
-    update_cache!(cache, t0, x0)
-    init_output!(output, cache, t0, tmax, q0)
-    sign_tstep = copysign(1, tmax - t0)
-
-    # Some auxiliary arrays for root-finding/event detection/Poincaré surface of section evaluation
-    g_tupl = g(dx, x, params, t)
-    g_tupl_old = _stored_event_tuple(g_tupl)
-    δt = zero(x[1])
-    δt_old = zero(x[1])
-
-    x_dx = vcat(x, dx)
-    g_dg = vcat(g_tupl[2], g_tupl_old[2])
-    x_dx_val = _stored_state(evaluate(x_dx))
-    g_dg_val = _stored_state(vcat(evaluate(g_tupl[2]), evaluate(g_tupl_old[2])))
-    evalaux = zero(first(x_dx_val))
-
-    tvS = Array{U}(undef, maxsteps + 1)
-    xvS = similar(xv)
-    gvS = similar(tvS)
-
-    # Integration
-    nsteps = 1
-    nevents = 1 #number of detected events
-    while sign_tstep * t0 < sign_tstep * tmax
-        δt_old = δt
-        δt = taylorstep!(cache, f!, abstol, params, reltol, minstepsize, maxstepsize)
-        # Below, δt has the proper sign according to the direction of the integration
-        δt = _exact_step(t0, sign_tstep * δt, tmax, sign_tstep)
-        if iszero(δt)
-            @warn("""The step-size is below the resolution of the time variable; aborting integration.""")
-            break
-        end
-        evaluate!(x, δt, x0) # new initial condition
-        tnext = t0 + δt
-        save_step!(output, cache, nsteps + 1, t0, tnext, sign_tstep, x0, sample)
-        g_tupl = g(dx, x, params, t)
-        nevents = findroot!(
-            t,
-            x,
-            dx,
-            g_tupl_old,
-            g_tupl,
-            eventorder,
-            tvS,
-            xvS,
-            gvS,
-            t0,
-            δt_old,
-            x_dx,
-            x_dx_val,
-            g_dg,
-            g_dg_val,
-            evalaux,
-            nrabstol,
-            newtoniter,
-            nevents,
-        )
-        g_tupl_old = _stored_event_tuple(g_tupl)
-        t0 = tnext
-        update_cache!(cache, t0, x0)
-        nsteps += 1
-        if nsteps > maxsteps
-            @warn("""
-            Maximum number of integration steps reached; exiting.
-            """)
-            break
-        end
-    end
-
-    return build_solution(copy_solution, tv, xv, psol(output, cache), tvS, xvS, gvS, nsteps, nevents)
+    kwargs...
+) where {F,G,T<:Real,U<:Number}
+    n = min(size(cache.xv, 2), maxsteps + 1)
+    events = RootFindingCache(g, q0, t0, n, eventorder, newtoniter, nrabstol)
+    return taylorinteg!(output, f!, q0, t0, tmax, abstol, cache, params;
+                        maxsteps, events, kwargs...)
 end
 
 function taylorinteg(
@@ -511,106 +493,14 @@ end
 
 function taylorinteg!(
     f!::F,
-    g,
-    q0::Array{U,1},
+    g::G,
+    q0::Vector{U},
     trange::AbstractVector{T},
     abstol::T,
     cache::VectorTRangeCache,
     params;
-    maxsteps::Int = 500,
-    eventorder::Int = 0,
-    newtoniter::Int = 10,
-    nrabstol::T = eps(typeof(abstol)),
-    reltol::T = zero(abstol),
-    minstepsize::T = zero(abstol),
-    maxstepsize::T = oftype(abstol, Inf),
-    copy_solution::Val = Val(true)
-) where {F,T<:Real,U<:Number}
-
-    (; xv, t, x, dx) = cache
-
-    # Initial conditions
-    output = TimeRangeOutput(trange)
-    t0 = first(trange)
-    tmax = _final_time(t0, last(trange))
-    sign_tstep = copysign(1, tmax - t0)
-    x0, sample = _working_state!(cache, output, q0)
-    update_cache!(cache, t0, x0)
-    init_output!(output, cache, t0, tmax, q0)
-
-    # Some auxiliary arrays for root-finding/event detection/Poincaré surface of section evaluation
-    g_tupl = g(dx, x, params, t)
-    g_tupl_old = _stored_event_tuple(g_tupl)
-    δt = zero(U)
-    δt_old = zero(U)
-
-    x_dx = vcat(x, dx)
-    g_dg = vcat(g_tupl[2], g_tupl_old[2])
-    x_dx_val = _stored_state(evaluate(x_dx))
-    g_dg_val = _stored_state(vcat(evaluate(g_tupl[2]), evaluate(g_tupl_old[2])))
-    evalaux = zero(first(x_dx_val))
-
-    tvS = Vector{U}(undef, min(length(trange), maxsteps + 1))
-    xvS = similar(xv, size(xv, 1), length(tvS))
-    gvS = similar(tvS)
-
-    # Integration
-    iter = 2
-    nsteps = 1
-    nevents = 1 #number of detected events
-    while sign_tstep * t0 < sign_tstep * tmax
-        δt_old = δt
-        δt = taylorstep!(cache, f!, abstol, params, reltol, minstepsize, maxstepsize)
-        # Below, δt has the proper sign according to the direction of the integration
-        δt = _exact_step(t0, sign_tstep * δt, tmax, sign_tstep)
-        if iszero(δt)
-            @warn("""The step-size is below the resolution of the time variable; aborting integration.""")
-            break
-        end
-        evaluate!(x, δt, x0) # new initial condition
-        tnext = t0 + δt
-        iter, done = save_step!(output, cache, iter, t0, tnext, sign_tstep, x0, sample)
-        done && break
-        g_tupl = g(dx, x, params, t)
-        # The number of crossings can exceed the number of prescribed times.
-        if nevents > length(tvS)
-            n = min(2 * length(tvS), maxsteps + 1)
-            resize!(tvS, n)
-            resize!(gvS, n)
-            xvS = copyto!(similar(xv, size(xv, 1), n), xvS)
-        end
-        nevents = findroot!(
-            t,
-            x,
-            dx,
-            g_tupl_old,
-            g_tupl,
-            eventorder,
-            tvS,
-            xvS,
-            gvS,
-            t0,
-            δt_old,
-            x_dx,
-            x_dx_val,
-            g_dg,
-            g_dg_val,
-            evalaux,
-            nrabstol,
-            newtoniter,
-            nevents,
-        )
-        g_tupl_old = _stored_event_tuple(g_tupl)
-        t0 = tnext
-        update_cache!(cache, t0, x0)
-        nsteps += 1
-        if nsteps > maxsteps
-            @warn("""
-            Maximum number of integration steps reached; exiting.
-            """)
-            break
-        end
-    end
-
-    return build_solution(copy_solution, output, cache, iter - 1, tvS, xvS, gvS, nevents)
+    kwargs...
+) where {F,G,T<:Real,U<:Number}
+    return taylorinteg!(TimeRangeOutput(trange), f!, g, q0, first(trange), last(trange),
+                        abstol, cache, params; kwargs...)
 end

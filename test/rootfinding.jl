@@ -477,6 +477,76 @@ import Logging: Warn
     )
 end
 
+@testset "Crossings in the last integration steps" begin
+    function f!(dx, x, p, t)
+        dx[1] = one(x[1])
+        return nothing
+    end
+    g(dx, x, p, t) = (p, x[1])
+
+    # x(t) = t - troot crosses zero inside a single step or in either of two steps.
+    for trange in (0.0:0.25:1.0, 1.0:-0.25:0.0)
+        t0, tmax = first(trange), last(trange)
+        cache = TaylorIntegration.init_cache(Val(false), trange, [0.0], 3, 6, f!, true)
+        for (h, s) in ((1.0, 0.375), (0.5, 0.125), (0.5, 0.875))
+            troot = t0 + s * (tmax - t0)
+            q0 = [t0 - troot]
+            opts = (maxsteps = 3, maxstepsize = h)
+            sampled = @inferred taylorinteg!(f!, g, q0, trange, 1e-16, cache, true; opts...)
+            for dense in (true, false)
+                sol = taylorinteg(f!, g, q0, t0, tmax, 6, 1e-16, true; opts..., dense)
+                @test sol.tevents == sampled.tevents == [troot]
+                @test sol.xevents == sampled.xevents == zeros(1, 1)
+                @test sol.gresids == sampled.gresids == [0.0]
+            end
+
+            # Reuse the cache with the first component of g set to false.
+            skipped = taylorinteg!(f!, g, q0 .+ 0.0625, trange, 1e-16, cache, false;
+                                   opts..., copy_solution = Val(false))
+            @test isempty(skipped.tevents) && isempty(skipped.gresids)
+            @test size(skipped.xevents) == (0, 1)
+            @test sampled.x[:, 1] == trange .- troot
+            @test skipped.x == sampled.x .+ 0.0625
+        end
+    end
+
+    # The derivative of x(t)^2 changes sign, although x(t)^2 does not.
+    g2(dx, x, p, t) = (true, x[1]^2)
+    sol = taylorinteg(f!, g2, [-0.25], [0.0, 1.0], 6, 1e-16; eventorder = 1)
+    @test sol.tevents == [0.25]
+    @test sol.gresids == [0.0]
+
+    # An event may depend on time alone, also during jet transport.
+    gt(dx, x, p, t) = (true, t - 0.125)
+    for h in (0.25, 1.0)
+        sol = taylorinteg(f!, gt, [1.0 + Taylor1(2)], 0.0, 1.0, 8, 1e-16; maxstepsize = h)
+        @test sol.tevents == [0.125]
+        @test sol.xevents[1, 1] == 1.125 + Taylor1(2)
+    end
+    disabled(dx, x, p, t) = (false, Taylor1(0.0, 0))
+    @test isempty(taylorinteg(f!, disabled, [0.0], 0.0, 1.0, 8, 1e-16; eventorder = 1).tevents)
+
+    # Only the event function needs to be evaluated at the final time.
+    function restricted!(dx, x, p, t)
+        @assert t[0] < 1.0
+        dx[1] = one(x[1])
+        return nothing
+    end
+    gated(dx, x, p, t) = (x[1][0] < p && dx[1][0] == 1.0, x[1])
+    for limit in (0.5, 1.0)
+        sol = taylorinteg(restricted!, gated, [-0.25], [0.0, 1.0], 8, 1e-16, limit)
+        @test sol.tevents == (limit == 0.5 ? Float64[] : [0.25])
+    end
+
+    # Newton's method alone converges to a zero outside the integration interval.
+    cubic(dx, x, p, t) = (true, (t - 0.2) * (t - 1.1) * (t - 1.2))
+    for trange in ([0.0, 1.0], [1.0, 0.0])
+        sol = taylorinteg(f!, cubic, [0.0], trange, 8, 1e-16)
+        @test sol.tevents ≈ [0.2]
+        @test abs(only(sol.gresids)) < 1e-15
+    end
+end
+
 @testset "Root evaluation with pre-allocated auxiliaries" begin
     sp = JetSpace(order = 2, variables = [:u, :v])
     u, v = variables(sp)

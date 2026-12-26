@@ -401,7 +401,8 @@ function taylorinteg!(
     reltol::T = zero(T),
     minstepsize::T = zero(T),
     maxstepsize::T = T(Inf),
-    copy_solution::Val = Val(true)
+    copy_solution::Val = Val(true),
+    events = nothing
 ) where {F,T<:Real,U<:Number}
 
     # Initial conditions
@@ -431,6 +432,9 @@ function taylorinteg!(
         tnext = t0 + δt
         # Several values of trange may correspond to the same integration step
         iter, done = save_step!(output, cache, iter, t0, tnext, sign_tstep, x0, sample)
+        if !isnothing(events)
+            findroot!(events, cache, params, t0, δt, tnext == tmax || nsteps == maxsteps)
+        end
         done && break
 
         t0 = tnext
@@ -444,6 +448,9 @@ function taylorinteg!(
         end
     end
 
+    if !isnothing(events)
+        return build_solution(copy_solution, output, cache, iter - 1, events)
+    end
     return build_solution(copy_solution, output, cache, iter - 1)
 end
 
