@@ -81,16 +81,16 @@ function findroot!(
     x_dx, x_dx_val, g_dg, g_dg_val, evalaux, nrabstol, newtoniter, nevents,
 )
     Base.depwarn("The positional `findroot!` method is deprecated. Use " *
-                 "`findroot!(events, cache, params, t0, δt, laststep)` instead.", :findroot!)
+                 "`findroot!(events, cache, params, t0, δt, laststep, previous)` instead.", :findroot!)
     surfacecrossing(g_tupl_old, g_tupl, eventorder) || return nevents
     events = (; eventorder, g_dg, g_dg_val, evalaux, nrabstol, newtoniter)
-    dt_nr = _refine_root!(events, g_tupl[2], g_tupl_old[2][eventorder], -δt_old, false)
+    dt_nr, residual = _refine_root!(events, g_tupl[2], g_tupl_old[2][eventorder], -δt_old)
     dof = length(x)
     copyto!(x_dx, 1, x, 1, dof)
     copyto!(x_dx, dof + 1, dx, 1, dof)
     _evaluate_root!(x_dx, dt_nr, x_dx_val, evalaux)
     tvS[nevents] = t0 + dt_nr
     _store_state!(xvS, nevents, view(x_dx_val, 1:dof))
-    gvS[nevents] = _stored_value(g_dg_val[1])
+    gvS[nevents] = _stored_value(residual)
     return nevents + 1
 end

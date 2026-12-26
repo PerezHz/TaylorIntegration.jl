@@ -102,18 +102,14 @@ build_solution(
     RootFindingCache(g, q0, t0, n, eventorder, newtoniter, nrabstol)
 
 Allocate the auxiliary arrays for the Newton-Raphson process and storage
-for `n` crossings of the surface defined by `g`. The first component of
-`g_old` indicates whether to look for a crossing in the previous step.
-The second component is the coefficient of order `eventorder` of `g`.
+for `n` crossings of the surface defined by `g`.
 """
-mutable struct RootFindingCache{G,T,U}
+mutable struct RootFindingCache{G,T,U,S}
     g::G
     eventorder::Int
     newtoniter::Int
     nrabstol::T
-    g_old::Tuple{Bool,U}
-    tstart::T
-    δt_old::T
+    tstart::S
     g_dg::Vector{Taylor1{U}}
     g_dg_val::Vector{U}
     x_val::Vector{U}
@@ -126,7 +122,7 @@ end
 
 function RootFindingCache(g::G, q0::Vector{U}, t0, n, eventorder, newtoniter, nrabstol) where {G,U}
     z = zero(first(q0))
-    return RootFindingCache(g, eventorder, newtoniter, nrabstol, (false, z), t0, zero(t0),
+    return RootFindingCache(g, eventorder, newtoniter, nrabstol, t0,
         Vector{Taylor1{U}}(undef, 2), [zero(z), zero(z)], zero(q0), zero(z),
         similar(q0, n), similar(q0, length(q0), n), similar(q0, n), 1)
 end
@@ -169,8 +165,9 @@ function surfacecrossing(
 end
 
 function surfacecrossing(a::Number, b::Number)
-    g_product = constant_term(a) * constant_term(b)
-    return g_product < zero(g_product)
+    # Comparing signs directly avoids underflow for small coefficients.
+    x, y = constant_term(a), constant_term(b)
+    return (x < zero(x) && y > zero(y)) || (y < zero(y) && x > zero(x))
 end
 
 """
@@ -215,117 +212,143 @@ equations of motion again.
 """
 function _shifted_polynomial(a, δt)
     b = _stored_value(a)
-    for j in 1:order(b), k in order(b):-1:j
-        b[k-1] += δt * b[k]
+    @inbounds for j in 1:order(b), k in order(b):-1:j
+        b[k-1] = oftype(b[k-1], b[k-1] + δt * b[k])
     end
     return b
 end
 
 """
-    findroot!(events, cache, params, t0, δt, laststep)
+    _event_at(events, cache, params, δt)
 
-Look for a sign change of the derivative of order `eventorder` of the
-event function in the step ending at `t0`. Both values of the first
-component of the event function must be `true`. Use the Taylor expansion
-about `t0` for the Newton-Raphson process.
+Evaluate the event function at time `cache.t[0] + δt` using the Taylor
+expansions of the solution and its derivative about `cache.t[0]`.
 """
-function findroot!(events::RootFindingCache{G,T,U}, cache, params, t0, δt, laststep) where {G,T,U}
-    (; g, eventorder, g_old, δt_old) = events
+function _event_at(events, cache, params, δt)
+    x = _shifted_polynomial.(cache.x, δt)
+    dx = _shifted_polynomial.(cache.dx, δt)
+    return events.g(dx, x, params, cache.t + δt)
+end
+
+"""
+    findroot!(events, cache, params, t0, δt, laststep, previous)
+
+Look for a sign change in the step ending at `t0` and, for the last
+step, also in the interval from `t0` to `t0 + δt`. Return the coefficient
+of order `eventorder` and the step size for the next call, or `nothing`
+if the first component of the event function is `false`.
+"""
+function findroot!(events::RootFindingCache, cache, params, t0, δt, laststep, previous)
+    (; g, eventorder) = events
     flag, g_val = g(cache.dx, cache.x, params, cache.t)
-    if !flag
-        events.g_old = (false, g_old[2])
-        return nothing
-    end
+    flag || return nothing
 
-    # An event depending only on time need not have the same coefficients as x.
-    if !(g_val isa Taylor1{U})
-        g_val = Taylor1(U[c + zero(first(cache.x)[0]) for c in g_val.coeffs], order(g_val))
-    end
+    # The coefficients of the event function and of x may have different types.
     coeff = g_val[eventorder]
-    if g_old[1] && surfacecrossing(g_old[2], coeff)
-        findroot!(events, cache.x, g_val, t0, g_old[2], -δt_old, false)
+    if !isnothing(previous) && surfacecrossing(previous[1], coeff)
+        dt_nr, residual = _refine_root!(events, g_val, previous[1], -previous[2])
+        _store_root!(events, cache.x, t0, dt_nr, residual)
     end
 
-    if laststep
-        # There is no next expansion at the final time. Check the sign
-        # before evaluating the first component of g at the other endpoint.
-        p = iszero(eventorder) ? g_val : derivative(g_val, eventorder)
-        g_end = evaluate(p, δt)
-        if surfacecrossing(p[0], g_end)
-            x = _shifted_polynomial.(cache.x, δt)
-            dx = _shifted_polynomial.(cache.dx, δt)
-            if first(g(dx, x, params, cache.t + δt))
-                findroot!(events, cache.x, p, t0, g_end, δt, true)
-            end
-        end
+    # The callback may reuse the same Taylor polynomial on the next call.
+    saved = if isnothing(previous) || !(previous[1] isa typeof(coeff))
+        _stored_value(coeff)
     else
-        # The coefficients of g may be those of x or dx, which are reused.
-        events.g_old = (true, _copy_value!(g_old[2], coeff))
-        events.δt_old = δt
+        _copy_value!(previous[1], coeff)
+    end
+    laststep || return saved, δt
+
+    # The step size controls the error in x, but not the error in the Taylor
+    # expansion of g. Evaluate g itself at the endpoint and at each iterate.
+    enabled, g_end = _event_at(events, cache, params, δt)
+    if enabled && surfacecrossing(saved, g_end[eventorder])
+        dt_nr, residual = _refine_root!(saved, g_end[eventorder], δt, events.nrabstol,
+                                       events.newtoniter) do h
+            h0 = constant_term(h)
+            _, gh = _event_at(events, cache, params, h0)
+            p = iszero(eventorder) ? gh : derivative(gh, eventorder)
+            if h isa Real
+                return p[0], iszero(order(p)) ? zero(p[0]) : p[1]
+            end
+            # For jet transport the time of the crossing is itself a Taylor polynomial.
+            return evaluate(p, h - h0), evaluate(derivative(p), h - h0)
+        end
+        # A zero at the final time is not a crossing. Allow for roundoff
+        # in the elapsed time, also when integrating backwards to zero.
+        tf = t0 + δt
+        if tf isa AbstractFloat &&
+           abs(constant_term(t0 + dt_nr) - tf) <= eps(one(tf)) * abs(tf - events.tstart)
+            return nothing
+        end
+        _store_root!(events, cache.x, t0, dt_nr, residual)
     end
     return nothing
 end
 
 """
-    _refine_root!(events, g_val, other, δt, laststep)
+    _refine_root!(events, g_val, other, δt)
+    _refine_root!(f, coeff, other, δt, nrabstol, newtoniter)
 
-Refine the estimate of a crossing by the Newton-Raphson method. Return
-the time relative to the center of the Taylor expansion and leave the
-residual in `events.g_dg_val[1]`.
+Refine the estimate of a crossing by the Newton-Raphson method. The
+function `f` returns the value and derivative of the event function at
+each iterate. Return the time relative to the center of the Taylor
+expansion and the residual.
 """
-function _refine_root!(events, g_val, other, δt, laststep)
+function _refine_root!(events, g_val::Taylor1, other, δt)
     (; eventorder, g_dg, g_dg_val, evalaux, nrabstol, newtoniter) = events
-    # For the last step g_val is already the derivative of order eventorder.
+    coeff = g_val[eventorder]
+    p = derivative(g_val, eventorder)
+    dp = derivative(p)
+    if !(g_val isa eltype(g_dg))
+        # In particular, a real event can be used with a complex state.
+        return _refine_root!(coeff, other, δt, nrabstol, newtoniter) do h
+            return evaluate(p, h), evaluate(dp, h)
+        end
+    end
+    g_dg[1], g_dg[2] = p, dp
+    return _refine_root!(coeff, other, δt, nrabstol, newtoniter) do h
+        _evaluate_root!(g_dg, h, g_dg_val, evalaux)
+        return g_dg_val[1], g_dg_val[2]
+    end
+end
+
+function _refine_root!(f::F, coeff, other, δt, nrabstol, newtoniter) where {F}
     # Use linear interpolation for the first guess.
-    coeff = laststep ? g_val[0] : g_val[eventorder]
     slope = (other - coeff) / δt
     dt_nr = -coeff / slope
-    g_dg[1] = laststep ? g_val : derivative(g_val, eventorder)
-    g_dg[2] = derivative(g_dg[1])
-
-    # Newton-Raphson iterations
     nriter = 1
     lo, hi = minmax(zero(δt), δt)
-    _evaluate_root!(g_dg, dt_nr, g_dg_val, evalaux)
-    while nrconvergencecriterion(g_dg_val[1], nrabstol, nriter, newtoniter)
+    val, deriv = f(dt_nr)
+    while nrconvergencecriterion(val, nrabstol, nriter, newtoniter)
         # Bisect the interval if the Newton iterate leaves it.
-        same_sign = constant_term(g_dg_val[1]) * constant_term(coeff) > 0
+        same_sign = (constant_term(val) > 0) == (constant_term(coeff) > 0)
         if same_sign == (δt > 0)
             lo = constant_term(dt_nr)
         else
             hi = constant_term(dt_nr)
         end
-        dt_nr = dt_nr - g_dg_val[1] / g_dg_val[2]
+        dt_nr = dt_nr - val / deriv
         if !(lo <= constant_term(dt_nr) <= hi)
             dt_nr = (lo + hi) / 2 + zero(dt_nr)
         end
-        _evaluate_root!(g_dg, dt_nr, g_dg_val, evalaux)
+        val, deriv = f(dt_nr)
         nriter += 1
     end
     nriter == newtoniter + 1 && @warn("""
       Newton-Raphson did not converge for prescribed tolerance and maximum allowed iterations.
       """)
-    return dt_nr
+    return dt_nr, val
 end
 
 """
-    findroot!(events, x, g_val, t0, other, δt, laststep)
+    _store_root!(events, x, t0, dt_nr, residual)
 
-Refine the estimate of a crossing between `t0` and `t0 + δt` and store
-the time, the value of the solution and the residual at the crossing.
+Store the time, the value of the solution and the residual at the crossing.
 """
-function findroot!(events::RootFindingCache, x, g_val, t0, other, δt, laststep)
-    (; x_val, evalaux, g_dg_val, nevents) = events
-    dt_nr = _refine_root!(events, g_val, other, δt, laststep)
-
-    # A zero at the final time is not a crossing. Allow for roundoff in
-    # the elapsed time, also when integrating backwards to zero.
+function _store_root!(events, x, t0, dt_nr, residual)
+    (; x_val, evalaux, nevents) = events
+    isfinite(constant_term(dt_nr)) && isfinite(constant_term(residual)) || return nothing
     tevent = t0 + dt_nr
-    tf = t0 + δt
-    if laststep && tf isa AbstractFloat &&
-       abs(constant_term(tevent) - tf) <= eps(one(tf)) * abs(tf - events.tstart)
-        return nothing
-    end
 
     # The number of crossings can exceed the number of prescribed times.
     if nevents > length(events.tvS)
@@ -337,7 +360,7 @@ function findroot!(events::RootFindingCache, x, g_val, t0, other, δt, laststep)
     _evaluate_root!(x, dt_nr, x_val, evalaux)
     events.tvS[nevents] = tevent
     _store_state!(events.xvS, nevents, x_val)
-    events.gvS[nevents] = _stored_value(g_dg_val[1])
+    events.gvS[nevents] = _stored_value(residual)
     events.nevents += 1
     return nothing
 end
@@ -467,7 +490,7 @@ function taylorinteg!(
     f!::F,
     g::G,
     q0::Vector{U},
-    t0::T,
+    t0::Real,
     tmax::Real,
     abstol::T,
     cache::Union{VectorCache,VectorTRangeCache},

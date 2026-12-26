@@ -392,7 +392,7 @@ function taylorinteg!(
     output::AbstractOutput,
     f::F,
     q0::Union{U,Vector{U}},
-    t0::T,
+    t0::Real,
     tmax::Real,
     abstol::T,
     cache::AbstractTaylorIntegrationCache,
@@ -415,6 +415,7 @@ function taylorinteg!(
     # Integration
     nsteps = 1
     iter = 2 # next index in cache.xv
+    previous = nothing
     while sign_tstep * t0 < sign_tstep * tmax
         δt = taylorstep!(cache, f, abstol, params, reltol, minstepsize, maxstepsize)
         if iszero(δt)
@@ -433,7 +434,8 @@ function taylorinteg!(
         # Several values of trange may correspond to the same integration step
         iter, done = save_step!(output, cache, iter, t0, tnext, sign_tstep, x0, sample)
         if !isnothing(events)
-            findroot!(events, cache, params, t0, δt, tnext == tmax || nsteps == maxsteps)
+            laststep = tnext == tmax || nsteps == maxsteps
+            previous = findroot!(events, cache, params, t0, δt, laststep, previous)
         end
         done && break
 

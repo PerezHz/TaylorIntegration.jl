@@ -589,6 +589,67 @@ end
     end
 end
 
+@testset "Values of the event function at crossings" begin
+    function unit_rate!(dx, x, p, t)
+        dx[1] = one(x[1])
+        return nothing
+    end
+
+    # The Taylor expansion of g about zero need not converge at the endpoint.
+    positive(dx, x, p, t) = (true, inv(1 + 2t))
+    fractional(dx, x, p, t) = (true, (t - 0.3) / (1 + 2t))
+    high_order(dx, x, p, t) = (true, 1 - 2t^8)
+    function borrowed(dx, x, buffer, t)
+        TaylorSeries.identity!(buffer, t - 0.25)
+        return true, buffer
+    end
+
+    for times in ((0.0, 1.0), ([0.0, 1.0],))
+        sol = taylorinteg(unit_rate!, positive, [0.0], times..., 7, 1e-16)
+        @test isempty(sol.tevents)
+        for ord in (7, 8)
+            sol = taylorinteg(unit_rate!, fractional, [0.0], times..., ord, 1e-16)
+            te = only(sol.tevents)
+            @test te ≈ 0.3 atol = 1e-15
+            @test only(sol.gresids) == (te - 0.3) / (1 + 2te)
+        end
+        sol = taylorinteg(unit_rate!, high_order, [0.0], times..., 7, 1e-16)
+        @test only(sol.tevents) ≈ 2.0^(-1/8)
+
+        # The second call to g overwrites the polynomial returned by the first.
+        buffer = Taylor1(0.0, 8)
+        sol = taylorinteg(unit_rate!, borrowed, [0.0], times..., 8, 1e-16, buffer)
+        @test sol.tevents == [0.25]
+        @test sol.xevents[:, 1] == [0.25]
+        @test sol.gresids == [0.0]
+    end
+
+    # A real event on a complex state and a Float64 event on a Float32 state.
+    # Check both the first of several steps and a single step.
+    event(dx, x, p, t) = (true, p * (t - 0.125))
+    for h in (0.25, 1.0), (q0, p) in (([1.0 + 1.0im], 1.0), (Float32[0], 1e-50))
+        sol = taylorinteg(unit_rate!, event, q0, 0.0, 1.0, 8, 1e-16, p; maxstepsize = h)
+        @test sol.tevents == [0.125]
+        @test sol.xevents[:, 1] == q0 .+ 0.125
+        @test sol.gresids == [0.0]
+    end
+
+    # Sign changes should not be lost when the product underflows.
+    @test TaylorIntegration.surfacecrossing(-1e-200, 1e-200)
+
+    # The initial time and the tolerance may have different types.
+    sol = taylorinteg(unit_rate!, event, [1.0], Real[0f0, 1.0], 8, 1e-16, 1.0;
+                      maxstepsize = 0.25)
+    @test sol.tevents == [0.125]
+
+    # The time of the crossing may depend on the initial conditions.
+    position(dx, x, p, t) = (true, x[1])
+    ξ = Taylor1(2)
+    sol = taylorinteg(unit_rate!, position, [-0.25 + ξ], 0.0, 1.0, 8, 1e-16)
+    @test only(sol.tevents) == 0.25 - ξ
+    @test iszero(only(sol.xevents))
+end
+
 @testset "Root evaluation with pre-allocated auxiliaries" begin
     sp = JetSpace(order = 2, variables = [:u, :v])
     u, v = variables(sp)
