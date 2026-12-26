@@ -38,6 +38,8 @@ const TI = TaylorIntegration
     s, e = TI._two_sum(1.0, 1e-17)
     @test big(s) + big(e) == big(1.0) + big(1e-17)
     @test check_step(0.0, 0.1, 10.0, 1) == 0.1                   # t0 = 0
+    @test check_step(0f0, 0.1, 1f0, 1) === prevfloat(0.1f0)
+    @test check_step(0f0, -0.1, -1f0, -1) === nextfloat(-0.1f0)
     check_step(4.0, 0.8802595366450658, 10.0, 1)                 # |t0| ≥ |δt|
     check_step(10.0, -0.3, 0.0, -1)
     check_step(1e-3, 0.7, 10.0, 1)                              # 0 < |t0| < |δt|

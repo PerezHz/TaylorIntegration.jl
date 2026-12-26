@@ -151,6 +151,9 @@ a step reaching `tmax` lands exactly on it. `sign_tstep = ±1` (forward/backward
 If `|δt|` is below the resolution of `t0` (no representable step `≤ |δt|` exists),
 it returns `zero(δt)`: callers must check `iszero(δt′)`, otherwise the time variable
 does not advance.
+
+If the step size and the time have different floating-point types, round
+the step size towards zero in the type of `t0` before computing the exact step.
 """
 function _exact_step(t0::T, δt::T, tmax::T, sign_tstep::Int) where {T<:AbstractFloat}
     t1 = t0 + δt
@@ -177,6 +180,10 @@ function _exact_step(t0::T, δt::T, tmax::T, sign_tstep::Int) where {T<:Abstract
     end
     error("_exact_step: no exact step found (t0 = $t0, δt = $δt)")
 end
+
+_exact_step(t0::T, δt::AbstractFloat, tmax::T, sign_tstep::Int) where {T<:AbstractFloat} =
+    _exact_step(t0, T(δt, RoundToZero), tmax, sign_tstep)
+
 # exact types (e.g. Rational): the sum is exact, only the clamp to `tmax` is needed
 _exact_step(t0::Real, δt::Real, tmax::Real, sign_tstep::Int) =
     sign_tstep * min(sign_tstep * δt, sign_tstep * (tmax - t0))

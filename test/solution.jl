@@ -415,6 +415,26 @@ end
         end
     end
 
+    # The step size may have higher precision than the times in trange.
+    @testset "Float64 initial conditions and Float32 times" begin
+        unit_rate(x, p, t) = one(x)
+        function unit_rate!(dx, x, p, t)
+            dx[1] = one(x[1])
+            return nothing
+        end
+        for times in (Float32[0.1, 0.7], Float32[0.2, 0.8]), trange in (times, reverse(times))
+            t0, tmax = first(trange), last(trange)
+            for (rhs, q0) in ((unit_rate, 0.0), (unit_rate!, [0.0]))
+                sol = taylorinteg(rhs, q0, trange, 6, 1f-8; parse_eqs = false)
+                @test sol.t == trange
+                @test vec(sol.x) == Float64.(trange) .- t0
+                step = taylorinteg(rhs, q0, t0, tmax, 6, 1f-8; parse_eqs = false)
+                @test step.t[end] === tmax
+                @test step.x[end] == sol.x[end]
+            end
+        end
+    end
+
     # Rounding the final time would change the integration interval.
     trange = Real[0.0, 1//10]
     cache = TI.init_cache(Val(false), trange, 0.0, 8, 6, f)
