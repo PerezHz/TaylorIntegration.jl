@@ -66,4 +66,6 @@ end
     return nothing
 end
 
+include("deprecated.jl")
+
 end #module

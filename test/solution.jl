@@ -330,6 +330,13 @@ end
         return nothing
     end
 
+    # The two forms of init_cache accept the same initial time.
+    for (rhs, q0) in ((f, 1.0), (f!, [1.0]))
+        cache = TI.init_cache(Val(false), 0.0im, q0, 3, 6, rhs)
+        reference = TI.init_cache(TI.NonDenseOutput(), 0.0im, q0, 3, 6, rhs)
+        @test cache.t == reference.t
+    end
+
     # Two steps with several samples inside each step and one at their common endpoint.
     for trange in (0.0:0.125:1.0, 1.0:-0.125:0.0)
         t0, tmax = first(trange), last(trange)

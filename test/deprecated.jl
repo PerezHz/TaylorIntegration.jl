@@ -1,0 +1,75 @@
+# This file is part of the TaylorIntegration.jl package; MIT licensed
+
+using TaylorIntegration
+using Test
+
+@testset "Deprecated integration methods" begin
+    local TI = TaylorIntegration
+    @taylorize step_scalar(x, p, t) = p * x
+    @taylorize function step_vector!(dx, x, p, t)
+        dx[1] = p * x[2]
+        dx[2] = -x[1]
+        return nothing
+    end
+    p = 2.0
+    abstol = 1e-16
+    for (f, q0) in ((step_scalar, 1.0), (step_vector!, [1.0, 0.5]))
+        for parse_eqs in (false, true)
+            cache = TI.init_cache(Val(false), 0.0, q0, 3, 12, f, p; parse_eqs)
+            @test cache.parse_eqs === Val(parse_eqs)
+            (; t, x, rv) = cache
+            if q0 isa Number
+                args = (t, x)
+                step = (; t, x, rv, parse_eqs = cache.parse_eqs)
+            else
+                (; dx, xaux) = cache
+                args = (t, x, dx, xaux)
+                step = (; t, x, dx, xaux, rv, parse_eqs = cache.parse_eqs)
+            end
+            reference = TI.init_cache(TI.NonDenseOutput(), 0.0, q0, 3, 12, f, p; parse_eqs)
+            # The relative tolerance and both step size bounds are optional.
+            for opts in ((), (1e-10,), (1e-10, 0.5), (1e-10, 0.0, 0.001))
+                expected = TI.taylorstep!(reference, f, abstol, p, opts...)
+                TI.update_cache!(cache, 0.0, q0)
+                @test_deprecated r"taylorstep!.*deprecated.*taylorstep!\(.*rv, parse_eqs"s begin
+                    δt = @inferred TI.taylorstep!(
+                        cache.parse_eqs, f, args..., abstol, p, rv, opts...)
+                    @test δt == expected
+                    @test x == reference.x
+                    if q0 isa Vector
+                        @test cache.dx == reference.dx
+                    end
+                end
+                @test (@inferred TI.taylorstep!(step, f, abstol, p, opts...)) == expected
+            end
+        end
+    end
+
+    for x in (Taylor1(1.0, 4), Taylor1.([1.0, 2.0], 4))
+        dof = x isa Vector ? length(x) : 1
+        psol = TI.init_psol(TI.DenseOutput(), 3, dof, x)
+        @test_deprecated r"DenseOutput" begin
+            storage = TI.init_psol(Val(true), 3, dof, x)
+            @test typeof(storage) === typeof(psol)
+            @test size(storage) == size(psol)
+        end
+        @test_deprecated r"NonDenseOutput" begin
+            storage = TI.init_psol(Val(false), 3, dof, x)
+            @test isnothing(storage)
+        end
+        @test_deprecated r"DenseOutput" begin
+            TI.set_psol!(Val(true), psol, 1, x)
+            @test (x isa Vector ? psol[:, 1] : psol[1]) == x
+        end
+        @test_deprecated r"NonDenseOutput" begin
+            result = TI.set_psol!(Val(false), nothing, 1, x)
+            @test isnothing(result)
+        end
+    end
+    @test_deprecated r"NonDenseOutput" TI.set_psol!(Val(false))
+    xv = zeros(2, 2)
+    @test_deprecated r"_store_state!" begin
+        TI._store_state_column!(xv, 2, [1.0, 2.0])
+        @test xv == [0.0 1.0; 0.0 2.0]
+    end
+end

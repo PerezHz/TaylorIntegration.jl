@@ -59,7 +59,7 @@ assigned entries of `psol` when possible. See also [`init_psol`](@ref).
 """
 @inline set_psol!(::DenseOutput, psol, nsteps, x::Taylor1) = _store_value!(psol, x, nsteps)
 @inline set_psol!(::DenseOutput, psol, nsteps, x::Vector) = _store_state!(psol, nsteps, x)
-@inline set_psol!(::NonDenseOutput, psol, nsteps, x) = nothing
+@inline set_psol!(::NonDenseOutput, args...) = nothing
 
 """
     init_output!(output::AbstractStepOutput, cache, t0, tmax, q0)

@@ -304,7 +304,7 @@ The arguments `Val(true)` and `Val(false)` are also accepted for dense and
 non-dense output, respectively. A call with `Val(false), trange` is
 equivalent to a call with `TimeRangeOutput(trange)`.
 """
-init_cache(::Val{D}, t0::Real, args...; kwargs...) where {D} =
+init_cache(::Val{D}, t0, args...; kwargs...) where {D} =
     init_cache(_step_output(D), t0, args...; kwargs...)
 init_cache(::Val{false}, trange::AbstractVector, args...; kwargs...) =
     init_cache(TimeRangeOutput(trange), args...; kwargs...)
