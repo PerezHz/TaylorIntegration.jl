@@ -267,9 +267,7 @@ function taylorstep!(
 ) where {F,T<:Real}
     (; t, x, dx, xaux, δx, dδx, jac, dvars, varsaux) = cache
     dof = length(δx)
-    if isnothing(jacobianfunc!) && !isassigned(dvars, 1)
-        _init_dvars!(dvars, x)
-    end
+    isnothing(jacobianfunc!) && _init_dvars!(dvars, x)
 
     # Compute the Taylor coefficients associated to the trajectory
     __jetcoeffs!(parse_eqs, f!, t, view(x, 1:dof), view(dx, 1:dof),
@@ -287,9 +285,11 @@ end
     _init_dvars!(dvars, x)
 
 Initialize the first-order variations used by [`stabilitymatrix!`](@ref)
-to compute the Jacobian by automatic differentiation.
+to compute the Jacobian by automatic differentiation. Reuse the variations
+already stored in `dvars`, also when the number of variables has changed.
 """
 function _init_dvars!(dvars, x::Vector{Taylor1{U}}) where {U}
+    isassigned(dvars, 1) && return nothing
     @assert get_numvars() == length(dvars) "`length(q0)` must be equal to number of variables set by `TaylorN`"
     for i in eachindex(dvars)
         dvars[i] = one(x[1]) * TaylorN(Taylor1{U}, i, order = 1)
@@ -478,7 +478,10 @@ end
     lyap_taylorinteg!(f!, q0, trange, abstol, rv, cache, params, jacobianfunc!; kwargs...)
 
 In-place version of [`lyap_taylorinteg`](@ref) using a preallocated
-`cache`. The returned solution uses the arrays in `cache`.
+`cache`. The first-order variations for automatic differentiation are
+reused. If `jacobianfunc!` is supplied, the entries of the Jacobian are
+set to zero at the beginning of the integration. The returned solution
+uses the arrays in `cache`.
 """
 function lyap_taylorinteg!(
     f!::F,
@@ -509,7 +512,15 @@ function lyap_taylorinteg!(
     parse_eqs::Val = cache.parse_eqs,
     kwargs...
 ) where {F,T<:Real,U<:Number,J}
-    isnothing(jacobianfunc!) && _init_dvars!(cache.dvars, cache.x)
+    if isnothing(jacobianfunc!)
+        _init_dvars!(cache.dvars, cache.x)
+    else
+        # A previous Jacobian may contain Taylor polynomials from x or params.
+        # Restore the original entries before setting their coefficients to zero.
+        (; jac, xaux) = cache
+        copyto!(jac, 1, xaux, length(cache.λtsum) + 1, length(jac))
+        foreach(TaylorSeries.zero!, jac)
+    end
     # Pass the Jacobian function and the caller's auxiliary variables to taylorstep!.
     step_kwargs = (; jacobianfunc!, parse_eqs, rv)
     return taylorinteg!(output, f!, q0, t0, tmax, abstol, cache, params;

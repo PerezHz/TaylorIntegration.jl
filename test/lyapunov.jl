@@ -273,14 +273,57 @@ import Logging: Warn
             jac[2, 2][0] = -a
             nothing
         end
+        function coupled!(dx, x, a, t)
+            dx[1] = t * x[1] + a[0] * x[2]
+            dx[2] = x[1]^2 / 2
+            nothing
+        end
+        function coupled_jac!(jac, x, a, t)
+            jac[1, 1][0] = t[0]
+            jac[1, 1][1] = t[1]
+            jac[1, 2] = a
+            jac[2, 1] = x[1]
+            nothing
+        end
 
         for times in ((0.0, 1.0), (0.0:0.125:1.0,))
+            local TI = TaylorIntegration
             sol = lyap_taylorinteg(
                 diagonal!, ones(2), times..., _order, _abstol, 0.5, diagonal_jac!;
                 maxstepsize = 0.5,
             )
             @test sol.λ[2:end, 1] ≈ fill(0.5, length(sol.t) - 1)
             @test sol.λ[2:end, 2] ≈ fill(-0.5, length(sol.t) - 1)
+
+            # A previous Jacobian may contain entries from both params and x.
+            q0 = ones(2)
+            a = Taylor1(-1.0, _order)
+            cache = TI.init_cache_lyap(first(times), q0, 100, _order, coupled!, a;
+                                       parse_eqs = false)
+            TI.lyap_taylorinteg!(coupled!, q0, times..., _abstol, cache.rv, cache, a,
+                                 coupled_jac!)
+            @test cache.jac[1, 1][1] == 1.0
+            @test cache.jac[1, 2] === a
+            @test cache.jac[2, 1] === cache.x[1]
+            reused = TI.lyap_taylorinteg!(diagonal!, q0, times..., _abstol, cache.rv,
+                                          cache, 0.5, diagonal_jac!; maxstepsize = 0.5)
+            @test a == Taylor1(-1.0, _order)
+            @test cache.jac[1, 1][1] == 0.0
+            @test reused.x ≈ sol.x
+            @test reused.λ ≈ sol.λ
+
+            # The first-order variations retain the variables used to initialize them.
+            variables!("δ", order = 1, numvars = 2, nowarn = true)
+            for i in eachindex(cache.dvars)
+                cache.dvars[i] = one(cache.x[1]) * TaylorN(Taylor1{Float64}, i, order = 1)
+            end
+            dvars = copy(cache.dvars)
+            variables!("ξ", order = 1, numvars = 3, nowarn = true)
+            auto = TI.lyap_taylorinteg!(diagonal!, q0, times..., _abstol, cache.rv,
+                                        cache, 0.5, nothing; maxstepsize = 0.5)
+            @test all(cache.dvars .=== dvars)
+            @test auto.x ≈ sol.x
+            @test auto.λ ≈ sol.λ
         end
     end
 

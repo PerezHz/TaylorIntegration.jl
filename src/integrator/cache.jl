@@ -481,6 +481,10 @@ function init_cache_lyap(
     tv = times isa AbstractVector ? times : Vector{typeof(t0)}(undef, maxsteps + 1)
     xv = Matrix{U}(undef, dof, length(tv))
     jac = [zero(x[1]) for _ in 1:dof, _ in 1:dof]
+    # Only the first dof entries of xaux are needed by jetcoeffs!.
+    # Keep the original entries of jac for subsequent integrations.
+    xaux = similar(x)
+    copyto!(xaux, dof + 1, jac, 1, length(jac))
     aux = (
         similar(xv),
         similar(q0),
@@ -502,12 +506,12 @@ function init_cache_lyap(
         _parse_eqs_val(parse_eqs),
     )
     if times isa AbstractVector
-        cache = LyapunovSpectrumTRangeCache(tv, xv, nothing, similar(x), x0, similar(q0), aux...)
+        cache = LyapunovSpectrumTRangeCache(tv, xv, nothing, xaux, x0, similar(q0), aux...)
         fill!(cache.xv, U(NaN))
         fill!(cache.λ, U(NaN))
         return cache
     end
-    return LyapunovSpectrumCache(tv, xv, nothing, similar(x), x0, aux...)
+    return LyapunovSpectrumCache(tv, xv, nothing, xaux, x0, aux...)
 end
 
 """
