@@ -174,10 +174,14 @@ function taylorinteg(
     maxsteps::Int = 500,
     parse_eqs::Bool = true,
     dense::Bool = true,
+    g::G = nothing,
+    eventorder::Int = 0,
+    newtoniter::Int = 10,
+    nrabstol::Union{Nothing,Real} = nothing,
     reltol::V = zero(V),
     minstepsize::V = zero(V),
     maxstepsize::V = V(Inf)
-) where {U<:Number,T<:Real,S<:Real,V<:Real}
+) where {G,U<:Number,T<:Real,S<:Real,V<:Real}
 
     # Promote integer initial conditions and mixed time and tolerance types
     if U <: Integer || T !== S || T !== V
@@ -191,7 +195,8 @@ function taylorinteg(
     q0 = _common_order(q0)
     cache = init_cache(output, t0, q0, maxsteps, order, f, params; parse_eqs)
     return taylorinteg!(output, f, q0, t0, tmax, abstol, cache, params; maxsteps,
-                        reltol, minstepsize, maxstepsize, copy_solution=Val(false))
+                        g, eventorder, newtoniter, nrabstol, reltol, minstepsize,
+                        maxstepsize, copy_solution=Val(false))
 end
 
 @doc doc"""
@@ -226,6 +231,23 @@ Currently, the recognized keyword arguments are:
 - `parse_eqs[=true]`: use the specialized method of `jetcoeffs!` created
     with [`@taylorize`](@ref).
 - `dense[=true]`: output the Taylor polynomial expansion at each time step.
+- `g[=nothing]`: event function for root finding with vector initial conditions.
+- `eventorder[=0]`: order of the derivative of the event function whose roots are computed.
+- `newtoniter[=10]`: maximum number of Newton-Raphson iterations per detected root.
+- `nrabstol[=eps(T)]`: allowed tolerance for the Newton-Raphson process, where
+    `T` is the type of `abstol` after promotion.
+
+For root finding, the function `g(dx, x, params, t)` returns a tuple
+`(cond1, cond2)`, where `cond1` is a `Bool` and `cond2` is a `Taylor1`.
+If `cond1` is `true` at both ends of a step and `cond2` changes sign,
+`taylorinteg` finds the crossing using a Newton-Raphson process. With
+`eventorder=n`, it searches for the roots of the `n`-th derivative of `cond2`.
+The fields `tevents`, `xevents` and `gresids` of the solution contain the
+times, states and residuals at the crossings, respectively.
+
+A root within machine precision of the final time, relative to the length of
+the integration interval, is treated as an endpoint. At most one crossing per
+step is detected. Decrease `maxstepsize` if several crossings may occur within a step.
 
 ## Examples
 
@@ -257,7 +279,10 @@ end
 
 sol = taylorinteg(f!, [3, 3], 0.0, 0.3, 25, 1.0e-20, maxsteps=100 )
 
-sol = taylorinteg(f!, [3, 3], 0.0, 0.3, 25, 1.0e-20, maxsteps=100, dense=true )
+# Find the times at which the first component reaches 6.
+g(dx, x, p, t) = (true, x[1] - 6)
+sol = taylorinteg(f!, [3, 3], 0.0, 0.3, 25, 1.0e-20; g)
+sol.tevents
 ```
 
 """ taylorinteg
@@ -273,14 +298,15 @@ or `x0::Vector{T}` at time `t0`.
 
 The method returns a `TaylorSolution` whose field `x` represents the computed values of
 the dependent variable(s), evaluated *only* at the times specified by
-the range `trange`.
+the range `trange`. With the keyword argument `g`, the search for crossings
+is performed at each integration step, independently of `trange`.
 
 ## Examples
 
 ```julia
 sol = taylorinteg(f, 3, 0.0:0.001:0.3, 25, 1.0e-20, maxsteps=100 )
 
-sol = taylorinteg(f!, [3, 3], 0.0:0.001:0.3, 25, 1.0e-20, maxsteps=100 );
+sol = taylorinteg(f!, [3, 3], 0.0:0.001:0.3, 25, 1.0e-20; g, maxsteps=100 );
 
 ```
 
@@ -294,13 +320,19 @@ function taylorinteg(
     params = nothing;
     maxsteps::Int = 500,
     parse_eqs::Bool = true,
+    g::G = nothing,
+    eventorder::Int = 0,
+    newtoniter::Int = 10,
+    nrabstol::Union{Nothing,Real} = nothing,
     reltol::V = zero(V),
     minstepsize::V = zero(V),
     maxstepsize::V = V(Inf)
-) where {U<:Number,T<:Real,V<:Real}
+) where {G,U<:Number,T<:Real,V<:Real}
 
-    # Promote integer initial conditions and mixed time and tolerance types
-    if U <: Integer || T !== V
+    # Root finding also accepts, e.g., trange = Real[0f0, 1.0] with abstol::Float64.
+    # Keep the prescribed times in this case.
+    promote_times = isnothing(g) ? T !== V : !(abstol isa T)
+    if U <: Integer || promote_times
         t0, abstol, reltol, minstepsize, maxstepsize, _ = promote(
             first(trange), abstol, reltol, minstepsize, maxstepsize, one(Float64))
         q0 = _promote_state(q0, t0)
@@ -313,8 +345,9 @@ function taylorinteg(
     # Allocation
     q0 = _common_order(q0)
     cache = init_cache(TimeRangeOutput(trange), q0, maxsteps, order, f, params; parse_eqs)
-    return taylorinteg!(f, q0, trange, abstol, cache, params; maxsteps, reltol,
-                        minstepsize, maxstepsize, copy_solution=Val(false))
+    return taylorinteg!(f, q0, trange, abstol, cache, params; maxsteps,
+                        g, eventorder, newtoniter, nrabstol, reltol, minstepsize,
+                        maxstepsize, copy_solution=Val(false))
 end
 
 """
@@ -402,12 +435,19 @@ function taylorinteg!(
     minstepsize::T = zero(T),
     maxstepsize::T = T(Inf),
     copy_solution::Val = Val(true),
-    events = nothing,
+    g::G = nothing,
+    eventorder::Int = 0,
+    newtoniter::Int = 10,
+    nrabstol::Union{Nothing,Real} = nothing,
     step_kwargs::NamedTuple = (;)
-) where {F,T<:Real,U<:Number}
+) where {F,G,T<:Real,U<:Number}
 
     # Initial conditions
     tmax = _final_time(t0, tmax)
+    events = if !isnothing(g)
+        tol = isnothing(nrabstol) ? eps(T) : nrabstol
+        RootFindingCache(g, cache, q0, t0, maxsteps, eventorder, newtoniter, tol)
+    end
     x0, sample = _working_state!(cache, output, q0)
     update_cache!(cache, t0, x0)
     init_output!(output, cache, t0, tmax, q0)
@@ -463,13 +503,12 @@ end
     taylorinteg!(output, f!, q0, t0, tmax, abstol, cache, params; kwargs...)
     taylorinteg!(f, x0, trange, abstol, cache, params; kwargs...)
     taylorinteg!(f!, q0, trange, abstol, cache, params; kwargs...)
-    taylorinteg!(output, f!, g, q0, t0, tmax, abstol, cache, params; kwargs...)
-    taylorinteg!(f!, g, q0, trange, abstol, cache, params; kwargs...)
 
 Integrate using a preallocated `cache`, returning a [`TaylorSolution`](@ref).
 This is the in-place, cache-mutating counterpart of [`taylorinteg`](@ref); callers
 that pass the same cache repeatedly can avoid rebuilding the working Taylor polynomials.
-The last two signatures are the root-finding variants.
+For vector initial conditions, use the keyword argument `g` for root finding
+as in [`taylorinteg`](@ref).
 
 Use `TaylorIntegration.DenseOutput()` to store the Taylor polynomials at each
 step or `TaylorIntegration.NonDenseOutput()` to save only the times and states.

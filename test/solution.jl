@@ -384,14 +384,14 @@ end
     times = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0]
     for trange in (times, reverse(times))
         t0 = first(trange)
-        for args in ((f, t0^2), (f!, [t0^2]), (f!, g, [t0^2]))
-            sol = taylorinteg(args..., trange, 6, 1e-16; maxstepsize = 0.5)
+        for (rhs, q0, event) in ((f, t0^2, nothing), (f!, [t0^2], nothing), (f!, [t0^2], g))
+            sol = taylorinteg(rhs, q0, trange, 6, 1e-16; g = event, maxstepsize = 0.5)
             @test vec(sol.x) == trange .^ 2
             stopped = @test_logs (Warn, r"Maximum number of integration steps") taylorinteg(
-                args..., trange, 6, 1e-16; maxsteps = 1, maxstepsize = 0.5)
+                rhs, q0, trange, 6, 1e-16; g = event, maxsteps = 1, maxstepsize = 0.5)
             @test vec(stopped.x)[1:4] == trange[1:4] .^ 2
             @test all(isnan, vec(stopped.x)[5:6])
-            initial = taylorinteg(args..., fill(t0, 3), 6, 1e-16)
+            initial = taylorinteg(rhs, q0, fill(t0, 3), 6, 1e-16; g = event)
             @test vec(initial.x) == fill(t0^2, 3)
         end
     end

@@ -2630,24 +2630,24 @@ import Logging: Warn
         #warm-up lap and preliminary tests
         @test_logs (Warn, max_iters_reached()) taylorinteg(
             pendulum!,
-            g,
             x0,
             t0,
             Tend,
             _order,
             _abstol,
-            Val(false),
+            Val(false);
+            g,
             maxsteps = 1,
         )
         @test_throws AssertionError taylorinteg(
             pendulum!,
-            g,
             x0,
             t0,
             Tend,
             _order,
             _abstol,
-            Val(false),
+            Val(false);
+            g,
             maxsteps = 1,
             eventorder = _order + 1,
         )
@@ -2655,13 +2655,13 @@ import Logging: Warn
         #testing 0-th order root-finding
         sol = (@test_logs min_level = Logging.Warn taylorinteg(
             pendulum!,
-            g,
             x0,
             t0,
             3Tend,
             _order,
             _abstol,
-            Val(false),
+            Val(false);
+            g,
             maxsteps = 1000,
         ))
         tv, xv, tvS, xvS, gvS = sol.t, sol.x, sol.tevents, sol.xevents, sol.gresids
@@ -2675,30 +2675,30 @@ import Logging: Warn
         tvr = [t0, Tend / 2, Tend, 3Tend / 2, 2Tend, 5Tend / 2, 3Tend]
         @test_logs (Warn, max_iters_reached()) taylorinteg(
             pendulum!,
-            g,
             x0,
             view(tvr, :),
             _order,
-            _abstol,
+            _abstol;
+            g,
             maxsteps = 1,
         )
         @test_throws AssertionError taylorinteg(
             pendulum!,
-            g,
             x0,
             view(tvr, :),
             _order,
-            _abstol,
+            _abstol;
+            g,
             maxsteps = 1,
             eventorder = _order + 1,
         )
         solr = (@test_logs min_level = Logging.Warn taylorinteg(
             pendulum!,
-            g,
             x0,
             view(tvr, :),
             _order,
-            _abstol,
+            _abstol;
+            g,
             maxsteps = 1000,
         ))
         xvr, tvSr, xvSr, gvSr = solr.x, solr.tevents, solr.xevents, solr.gresids

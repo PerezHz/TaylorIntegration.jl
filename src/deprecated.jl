@@ -107,6 +107,32 @@ Base.@deprecate(
 
 # Root finding
 Base.@deprecate(
+    taylorinteg(f!, g, q0::Vector{U}, t0::T, tmax::T, order::Int, abstol::T,
+                params = nothing; kwargs...) where {T<:Real,U<:Number},
+    taylorinteg(f!, q0, t0, tmax, order, abstol, params; g, kwargs...),
+    false,
+)
+Base.@deprecate(
+    taylorinteg(f!, g, q0::Vector{U}, trange::AbstractVector{T}, order::Int,
+                abstol::T, params = nothing; kwargs...) where {T<:Real,U<:Number},
+    taylorinteg(f!, q0, trange, order, abstol, params; g, kwargs...),
+    false,
+)
+Base.@deprecate(
+    taylorinteg!(output::Union{Val,AbstractOutput}, f!::F, g::G, q0::Vector{U},
+                 t0::Real, tmax::Real, abstol::T, cache::Union{VectorCache,VectorTRangeCache},
+                 params; kwargs...) where {F,G,T<:Real,U<:Number},
+    taylorinteg!(output, f!, q0, t0, tmax, abstol, cache, params; g, kwargs...),
+    false,
+)
+Base.@deprecate(
+    taylorinteg!(f!::F, g::G, q0::Vector{U}, trange::AbstractVector{T}, abstol::T,
+                 cache::VectorTRangeCache, params; kwargs...) where {F,G,T<:Real,U<:Number},
+    taylorinteg!(f!, q0, trange, abstol, cache, params; g, kwargs...),
+    false,
+)
+
+Base.@deprecate(
     _stored_event_tuple(g_tupl::Tuple{Bool,<:Taylor1}),
     (g_tupl[1], _stored_value(g_tupl[2])),
     false,

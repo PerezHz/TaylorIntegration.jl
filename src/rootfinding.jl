@@ -99,10 +99,11 @@ build_solution(
 
 
 """
-    RootFindingCache(g, q0, t0, n, eventorder, newtoniter, nrabstol)
+    RootFindingCache(g, cache, q0, t0, maxsteps, eventorder, newtoniter, nrabstol)
 
 Allocate the auxiliary arrays for the Newton-Raphson process and storage
-for `n` crossings of the surface defined by `g`.
+for the crossings of the surface defined by `g`. For output at prescribed
+times, grow the arrays as needed if there are more crossings than times.
 """
 mutable struct RootFindingCache{G,T,U,S}
     g::G
@@ -120,7 +121,13 @@ mutable struct RootFindingCache{G,T,U,S}
     nevents::Int
 end
 
-function RootFindingCache(g::G, q0::Vector{U}, t0, n, eventorder, newtoniter, nrabstol) where {G,U}
+function RootFindingCache(g::G, cache, q0, t0, maxsteps, eventorder, newtoniter, nrabstol) where {G}
+    cache isa Union{VectorCache,VectorTRangeCache} ||
+        throw(ArgumentError("Root finding requires vector initial conditions and a vector integration cache"))
+    @assert 0 ≤ eventorder ≤ order(cache.t) "`eventorder` must be between 0 and `order`"
+
+    n = min(size(cache.xv, 2), maxsteps + 1)
+    U = eltype(q0)
     z = zero(first(q0))
     return RootFindingCache(g, eventorder, newtoniter, nrabstol, t0,
         Vector{Taylor1{U}}(undef, 2), [zero(z), zero(z)], zero(q0), zero(z),
@@ -363,206 +370,4 @@ function _store_root!(events, x, t0, dt_nr, residual)
     events.gvS[nevents] = _stored_value(residual)
     events.nevents += 1
     return nothing
-end
-
-"""
-    taylorinteg(f, g, x0, t0, tmax, order, abstol, params[=nothing]; kwargs... )
-    taylorinteg(f, g, x0, trange, order, abstol, params[=nothing]; kwargs... )
-
-Root-finding method of `taylorinteg`.
-
-Given a function `g(dx, x, params, t)::Tuple{Bool, Taylor1{T}}`,
-called the event function, `taylorinteg` checks for the occurrence of a root
-or event defined by `cond2 == 0` (`cond2::Taylor1{T}`)
-if `cond1::Bool` is satisfied (`true`); `g` is thus assumed to return the
-tuple (cond1, cond2). Then, `taylorinteg` attempts to find that
-root (or event, or crossing) by performing a Newton-Raphson process. When
-called with the `eventorder=n` keyword argument, `taylorinteg` searches for the
-roots of the `n`-th derivative of `cond2`, which is computed via automatic
-differentiation.
-
-A crossing requires a change of sign and `cond1` must be `true` at both
-ends of the step. A root within machine precision of the final time,
-relative to the length of the integration interval, is treated as an
-endpoint. At most one crossing per step is detected. Decrease `maxstepsize`
-if several crossings may occur within a step.
-
-The keyword arguments are:
-- `maxsteps[=500]`: maximum number of integration steps.
-- `parse_eqs[=true]`: use the specialized method of `jetcoeffs!` created
-    with [`@taylorize`](@ref).
-- `eventorder[=0]`: order of the derivative of `g` whose roots are computed.
-- `newtoniter[=10]`: maximum Newton-Raphson iterations per detected root.
-- `nrabstol[=eps(T)]`: allowed tolerance for the Newton-Raphson process; T is the common
-    type of `t0`, `tmax` (or `eltype(trange)`) and `abstol`.
-- `dense[=true]`: output the Taylor polynomial expansion at each time step.
-
-
-## Examples:
-
-```julia
-using TaylorIntegration
-
-function pendulum!(dx, x, params, t)
-    dx[1] = x[2]
-    dx[2] = -sin(x[1])
-    nothing
-end
-
-g(dx, x, params, t) = (true, x[2])
-
-x0 = [1.3, 0.0]
-
-# find the roots of `g` along the solution
-sol = taylorinteg(pendulum!, g, x0, 0.0, 22.0, 28, 1.0E-20)
-
-# find the roots of the 2nd derivative of `g` along the solution
-sol = taylorinteg(pendulum!, g, x0, 0.0, 22.0, 28, 1.0E-20; eventorder=2)
-
-# find the roots of `g` along the solution, with dense solution output
-sol = taylorinteg(pendulum!, g, x0, 0.0, 22.0, 28, 1.0E-20, dense=true)
-
-# times at which the solution will be returned
-tv = 0.0:1.0:22.0
-
-# find the roots of `g` along the solution; return the solution *only* at each value of `tv`
-sol = taylorinteg(pendulum!, g, x0, tv, 28, 1.0E-20)
-
-# find the roots of the 2nd derivative of `g` along the solution; return the solution *only* at each value of `tv`
-sol = taylorinteg(pendulum!, g, x0, tv, 28, 1.0E-20; eventorder=2)
-```
-
-"""
-function taylorinteg(
-    f!,
-    g,
-    q0::Array{U,1},
-    t0::T,
-    tmax::T,
-    order::Int,
-    abstol::T,
-    params = nothing;
-    maxsteps::Int = 500,
-    parse_eqs::Bool = true,
-    dense::Bool = true,
-    eventorder::Int = 0,
-    newtoniter::Int = 10,
-    nrabstol::T = eps(T),
-    reltol::T = zero(T),
-    minstepsize::T = zero(T),
-    maxstepsize::T = T(Inf)
-) where {T<:Real,U<:Number}
-
-    @assert order ≥ eventorder "`eventorder` must be less than or equal to `order`"
-
-    # Allocation
-    output = _step_output(dense)
-    q0 = _common_order(q0)
-    cache = init_cache(output, t0, q0, maxsteps, order, f!, params; parse_eqs)
-
-    return taylorinteg!(
-        output,
-        f!,
-        g,
-        q0,
-        t0,
-        tmax,
-        abstol,
-        cache,
-        params;
-        maxsteps,
-        eventorder,
-        newtoniter,
-        nrabstol,
-        reltol,
-        minstepsize,
-        maxstepsize,
-        copy_solution=Val(false)
-    )
-end
-
-function taylorinteg!(::Val{D}, f!::F, g, q0, t0, tmax, abstol, cache, params; kwargs...) where {D,F}
-    return taylorinteg!(_step_output(D), f!, g, q0, t0, tmax, abstol, cache, params; kwargs...)
-end
-
-function taylorinteg!(
-    output::AbstractOutput,
-    f!::F,
-    g::G,
-    q0::Vector{U},
-    t0::Real,
-    tmax::Real,
-    abstol::T,
-    cache::Union{VectorCache,VectorTRangeCache},
-    params;
-    maxsteps::Int = 500,
-    eventorder::Int = 0,
-    newtoniter::Int = 10,
-    nrabstol::T = eps(T),
-    kwargs...
-) where {F,G,T<:Real,U<:Number}
-    n = min(size(cache.xv, 2), maxsteps + 1)
-    events = RootFindingCache(g, q0, t0, n, eventorder, newtoniter, nrabstol)
-    return taylorinteg!(output, f!, q0, t0, tmax, abstol, cache, params;
-                        maxsteps, events, kwargs...)
-end
-
-function taylorinteg(
-    f!,
-    g,
-    q0::Array{U,1},
-    trange::AbstractVector{T},
-    order::Int,
-    abstol::T,
-    params = nothing;
-    maxsteps::Int = 500,
-    parse_eqs::Bool = true,
-    eventorder::Int = 0,
-    newtoniter::Int = 10,
-    nrabstol::T = eps(typeof(abstol)),
-    reltol::T = zero(abstol),
-    minstepsize::T = zero(abstol),
-    maxstepsize::T = oftype(abstol, Inf)
-) where {T<:Real,U<:Number}
-
-    @assert order ≥ eventorder "`eventorder` must be less than or equal to `order`"
-
-    # Check if trange is increasingly or decreasingly sorted
-    @assert (issorted(trange) || issorted(trange, rev = true)) "`trange` or `reverse(trange)` must be sorted"
-
-    # Allocation
-    q0 = _common_order(q0)
-    cache = init_cache(TimeRangeOutput(trange), q0, maxsteps, order, f!, params; parse_eqs)
-
-    return taylorinteg!(
-        f!,
-        g,
-        q0,
-        trange,
-        abstol,
-        cache,
-        params;
-        maxsteps,
-        eventorder,
-        newtoniter,
-        nrabstol,
-        reltol,
-        minstepsize,
-        maxstepsize,
-        copy_solution=Val(false)
-    )
-end
-
-function taylorinteg!(
-    f!::F,
-    g::G,
-    q0::Vector{U},
-    trange::AbstractVector{T},
-    abstol::T,
-    cache::VectorTRangeCache,
-    params;
-    kwargs...
-) where {F,G,T<:Real,U<:Number}
-    return taylorinteg!(TimeRangeOutput(trange), f!, g, q0, first(trange), last(trange),
-                        abstol, cache, params; kwargs...)
 end
