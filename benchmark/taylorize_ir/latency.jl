@@ -2,11 +2,12 @@
 
 # Run each variant in a fresh process. Load both sets of dependencies before
 # timing the definitions, since the two macros do their work at different times.
-include("TaylorizeIR.jl")
-if only(ARGS) == "ir"
+variant = only(ARGS)
+include(variant == "previous" ? abspath(ENV["TAYLORIZE_IR_BASELINE"]) : "TaylorizeIR.jl")
+if variant in ("previous", "ir")
     import .TaylorizeIR: @taylorize
-elseif only(ARGS) != "current"
-    error("Expected current or ir")
+elseif variant != "current"
+    error("Expected current, previous or ir")
 end
 using TaylorIntegration
 
