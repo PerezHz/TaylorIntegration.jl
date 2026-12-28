@@ -23,12 +23,12 @@ function check_coefficients(
     if x0 isa AbstractVector
         TI.jetcoeffs!(f, ref..., similar(ref[2]), p)
         for i in eachindex(x0)
-            @test args[2][i].coeffs ≈ ref[2][i].coeffs
-            @test args[3][i][0:degree-1] ≈ ref[3][i][0:degree-1]
+            @test args[2][i] ≈ ref[2][i]
+            @test all(k -> args[3][i][k] ≈ ref[3][i][k], 0:degree-1)
         end
     else
         TI.jetcoeffs!(f, ref..., p)
-        @test args[2].coeffs ≈ ref[2].coeffs
+        @test args[2] ≈ ref[2]
     end
     @test (@allocated TI.jetcoeffs!(Val(f), args..., p, rv)) == 0
     return rv
@@ -350,12 +350,99 @@ end
     @test last(sol.x) ≈ 0.1 * exp(0.2)
 end
 
+@taylorize constant_rate(x, p, t) = p
+@taylorize mixed(x, p, t) = (x + t) / (t + p)
+
+@taylorize function shifted!(dx, x, delay, t)
+    a = t + delay
+    b = t - delay
+    dx[1] = a - x[2]
+    dx[2] = x[1] - b
+    return nothing
+end
+
+@testset "Jet transport with TaylorN" begin
+    # The variables and the order of the variational expansion are those
+    # of the initial conditions, independent of the default space.
+    sp = JetSpace(order = 4, variables = [:u, :v])
+    u, v = variables(sp)
+    x0 = 0.5 + u
+    q0 = [1.3 + u, v]
+    output = TI.NonDenseOutput()
+    check_coefficients(linear!, [x0], 0.5 + v, 12; t0 = 0.0)
+    check_coefficients(phases!, q0, nothing, 12; t0 = 0.25)
+    check_coefficients(mixed, x0, 2, 12; t0 = 0.25)
+    for a in (x0, -x0)
+        check_coefficients(scalar, a, abs, 12; t0 = 0.0)
+    end
+    t, y = TI.init_expansions(0.0, u, 12)
+    @test_throws DomainError TI._allocate_jetcoeffs!(Val(scalar), t, y, abs)
+    for p in (-1, -2)
+        check_coefficients(power, 2 + u, p, 12; t0 = 0.0)
+    end
+    # For x' = x^p and x(0) = u, the coefficient of t^2 is proportional to
+    # u^(2p-1), which vanishes at order four in u for p ≥ 3.
+    for p in (3, 4)
+        t, y = TI.init_expansions(0.0, u, 12)
+        rv = TI._allocate_jetcoeffs!(Val(power), t, y, p)
+        TI.jetcoeffs!(Val(power), t, y, p, rv)
+        @test y[1] == u^p
+        @test all(iszero, y[2:end])
+        @test (@allocated TI.jetcoeffs!(Val(power), t, y, p, rv)) == 0
+    end
+    for (f, y0, p) in ((power, x0, 2), (pendula!, q0, 1), (shifted!, q0, 0.25))
+        cache = @test_logs TI.init_cache(output, 0.0, y0, 100, 12, f, p)
+        @test cache.parse_eqs === Val(true)
+        @test cache.rv isa TI.TaylorizeIR.Jet
+        check_coefficients(f, y0, p, 12; t0 = 0.25, rv = cache.rv)
+        sol = taylorinteg!(output, f, y0, 0.0, 0.5, 1e-14, cache, p)
+        ref = taylorinteg(f, y0, 0.0, 0.5, 12, 1e-14, p; parse_eqs = false, dense = false)
+        @test last(sol.t) == 0.5
+        @test sol.t == ref.t
+        @test sol.x == ref.x
+        @test all(c -> space(c) === sp && order(c) == order(u), sol.x)
+        if f === power
+            @test last(sol.x) ≈ x0 / (1 - 0.5x0)
+            check_coefficients(power, x0, -1.5, 12; t0 = 0.0, rv = cache.rv)
+        end
+    end
+
+    # A TaylorN parameter is constant with respect to time.
+    t, y = TI.init_expansions(0.0, x0, 12)
+    rv = TI._allocate_jetcoeffs!(Val(constant_rate), t, y, v)
+    tmp = only(rv.tmp)
+    TI.jetcoeffs!(Val(constant_rate), t, y, v, rv)
+    @test only(rv.tmp) === tmp
+    @test y[1] == v
+    @test all(iszero, y[2:end])
+
+    # The two derivatives are assigned a dependent variable and a temporary
+    # Taylor expansion. Neither may share coefficients with the derivative.
+    t, x, dx = TI.init_expansions(0.0, q0, 12)
+    rv = TI._allocate_jetcoeffs!(Val(pendula!), t, x, dx, 1)
+    TI.jetcoeffs!(Val(pendula!), t, x, dx, 1, rv)
+    saved = deepcopy(dx)
+    TI.TaylorSeries.zero!(x[2][0])
+    @test dx[1] == saved[1]
+    check_coefficients(pendula!, [0.25 + v, u], 1, 12; t0 = 0.0, rv)
+    @test dx[2] == saved[2]
+
+    # A change of variables or of variational order requires a new cache.
+    other = JetSpace(order = 4, variables = [:a, :b])
+    for q in (variables(other), variables(sp; order = 2))
+        args = TI.init_expansions(0.0, q, 12)
+        @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), args..., 1, rv)
+    end
+    # A higher coefficient of the parameter can have a different order.
+    p = Taylor1(1.0 + v, 12)
+    p.coeffs[4] = first(variables(sp; order = 2))
+    @test_throws DimensionMismatch TI._allocate_jetcoeffs!(Val(mixed), t, y, p)
+end
+
 @testset "Jet transport and threaded loops with the default method" begin
-    u, v = variables(JetSpace(order = 2, variables = [:u, :v]))
     ξ = Taylor1(2)
     output = TI.NonDenseOutput()
     for (f, x0, p) in (
-        (pendula!, [0.25 + u, v], 1),
         (pendula!, [0.25 + ξ, zero(ξ)], 1),
         (threaded!, [0.25, 0.5], nothing),
     )

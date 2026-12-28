@@ -1,29 +1,66 @@
 # This file is part of the TaylorIntegration.jl package; MIT licensed
 
+"""
+    expansion!(j, k, n, a)
+
+Write the coefficient of order `k` of `a` as a coefficient of the same
+type as the dependent variables. This is needed, for example, when a
+derivative depends only on the time or is a constant.
+"""
+@inline function expansion!(j::Jet{T}, k, n, a) where {T}
+    a isa Taylor1{T} && return a, n
+    c = temporary!(j, k, n+1)
+    if a isa Taylor1 || a isa TaylorN
+        check_order(j, a, k)
+        TS.identity!(c, a, k)
+    elseif T <: TaylorN
+        TS.zero!(c, k)
+        iszero(k) && TS.constant_term!(c[0], convert(TS.numtype(c[0]), a))
+    else
+        TS.identity!(c, convert(T, a), k)
+    end
+    return c, n+1
+end
+
+# A time expansion may have scalar coefficients even in jet transport.
+const Operand{T,S} = Union{Taylor1{T},Taylor1{S},Real,T}
+
 # Use the same in-place operations of TaylorSeries as in parse_eqs.jl.
 # Each operation updates the coefficient of order k of its result. An
 # assignment to a temporary array may already provide the destination.
 for op in (:+, :-, :*, :/)
     rule = getfield(TS, TS._dict_binary_ops[op][1])
-    @eval @inline function (j::Jet{T})(
-        k, n::Int, ::typeof($op), a::Union{Taylor1{T},Real}, b::Union{Taylor1{T},Real};
+    @eval @inline function (j::Jet{T,S})(
+        k, n::Int, ::typeof($op), a::Operand{T,S}, b::Operand{T,S};
         dest = nothing,
-    ) where {T}
+    ) where {T,S}
         # An operation on the parameters alone requires no Taylor expansion.
-        a isa Real && b isa Real && return ($op(a, b), n)
-        a isa Taylor1 && check_order(j, a)
-        b isa Taylor1 && check_order(j, b)
-        if $op === (/) && b isa Taylor1 && iszero(b[0])
+        !(a isa Taylor1 || b isa Taylor1) && return ($op(a, b), n)
+        # Parameters that are Taylor polynomials are constant in time.
+        a isa TaylorN && ((a, n) = expansion!(j, k, n, a))
+        b isa TaylorN && ((b, n) = expansion!(j, k, n, b))
+        a isa Taylor1 && check_order(j, a, k)
+        b isa Taylor1 && check_order(j, b, k)
+        U = a isa Union{T,Taylor1{T}} || b isa Union{T,Taylor1{T}} ? T : S
+        if $op === (/) && b isa Taylor1 && iszero(TS.constant_term(b[0]))
             throw(DomainError(b[0], "Division requires a nonzero constant term"))
         end
-        c = isnothing(dest) ? temporary!(j, k, n+1) : dest
+        # Division needs both expansions with the same coefficient type.
+        if $op === (/) && U === T && T !== S
+            a isa Taylor1{S} && ((a, n) = expansion!(j, k, n, a))
+            b isa Taylor1{S} && ((b, n) = expansion!(j, k, n, b))
+        end
+        c = isnothing(dest) ? temporary!(j, k, n+1, U) : dest
         @inline $rule(c, a, b, k)
         if ($op === (+) || $op === (-)) && a isa Taylor1 && b isa Real &&
                 iszero(k) && complete(j, a)
             # A time shift only changes the constant term. A delayed
             # evaluation can need the entire expansion at order zero.
-            copyto!(c.coeffs, 2, a.coeffs, 2, j.degree)
-            push!(j.complete, c => false)
+            for i in 1:j.degree
+                TS.identity!(c, a, i)
+            end
+            known = U === T ? j.complete : j.shifts
+            push!(known, c => false)
         end
         # Products, sums and differences of two expansions do not read
         # lower coefficients of their result. A later sum may reuse c.
@@ -47,8 +84,8 @@ The order of the operations is unchanged, including for `c - (a * b)`.
 @inline function combine(j::Jet{T}, k, n, f::F, a, b, left, right) where {T,F}
     if (f === (+) || f === (-)) && a isa Taylor1{T} && b isa Taylor1{T} &&
             (left isa Temporary || right isa Temporary)
-        check_order(j, a)
-        check_order(j, b)
+        check_order(j, a, k)
+        check_order(j, b, k)
         c = left isa Temporary ? a : b
         f === (+) ? TS.add!(c, a, b, k) : TS.subst!(c, a, b, k)
         return (; temporary = c, n)
@@ -62,11 +99,11 @@ end
 Compute a sum or product of three or more terms from left to right.
 Julia represents `a + b + c` and `a * b * c` as a single call.
 """
-@inline function (j::Jet{T})(
+@inline function (j::Jet{T,S})(
     k, n::Int, op::Union{typeof(+),typeof(*)},
-    a::Union{Taylor1{T},Real}, b::Union{Taylor1{T},Real},
-    c::Union{Taylor1{T},Real}, args::Vararg{Union{Taylor1{T},Real},N},
-) where {T,N}
+    a::Operand{T,S}, b::Operand{T,S},
+    c::Operand{T,S}, args::Vararg{Operand{T,S},N},
+) where {T,S,N}
     ab, m = j(k, n, op, a, b)
     return j(k, m, op, ab, c, args...)
 end
@@ -77,14 +114,14 @@ end
 Compute the coefficient of order `k` of `a*b + c` using the recursion
 relations for multiplication and addition.
 """
-@inline function (j::Jet{T})(
-    k, n::Int, ::typeof(muladd), a::Union{Taylor1{T},Real},
-    b::Union{Taylor1{T},Real}, c::Union{Taylor1{T},Real},
-) where {T}
+@inline function (j::Jet{T,S})(
+    k, n::Int, ::typeof(muladd), a::Operand{T,S},
+    b::Operand{T,S}, c::Operand{T,S},
+) where {T,S}
     if a isa Real && b isa Real
-        c isa Real && return (muladd(a, b, c), n)
+        !(c isa Taylor1) && return (muladd(a, b, c), n)
         # muladd promotes all three arguments before multiplying.
-        x, y, _ = promote(a, b, zero(T))
+        x, y, _ = promote(a, b, zero(TS.constant_term(c[0])))
         return j(k, n, +, x * y, c)
     end
     ab, m = j(k, n, *, a, b)
@@ -92,20 +129,20 @@ relations for multiplication and addition.
 end
 
 # The reciprocal uses the recursion relation for division.
-@inline (j::Jet{T})(k, n::Int, ::typeof(inv), a::Taylor1{T}) where {T} =
-    j(k, n, /, one(T), a)
+@inline (j::Jet)(k, n::Int, ::typeof(inv), a::Taylor1) =
+    j(k, n, /, one(TS.constant_term(a[0])), a)
 
 # These operations need only the Taylor expansion of the result.
-for op in (:+, :-, :exp, :expm1, :log, :log1p, :zero, :one, :abs, :deg2rad, :rad2deg)
+for op in (:+, :-, :exp, :expm1, :log, :log1p, :zero, :one, :deg2rad, :rad2deg)
     rule = getfield(TS, TS._dict_unary_ops[op][1])
-    @eval @inline function (j::Jet{T})(k, n::Int, ::typeof($op), a::Taylor1{T}) where {T}
-        check_order(j, a)
-        if $op === log && iszero(a[0])
+    @eval @inline function (j::Jet)(k, n::Int, ::typeof($op), a::Taylor1{T}) where {T}
+        check_order(j, a, k)
+        if $op === log && iszero(TS.constant_term(a[0]))
             throw(DomainError(a[0], "Logarithm requires a nonzero constant term"))
-        elseif $op === log1p && a[0] == -1
+        elseif $op === log1p && TS.constant_term(a[0]) == -1
             throw(DomainError(a[0], "The series for log1p(x) diverges at x = -1"))
         end
-        c = temporary!(j, k, n+1)
+        c = temporary!(j, k, n+1, T)
         $rule(c, a, k)
         return c, n+1
     end
@@ -115,13 +152,13 @@ end
 for op in (:tan, :tanh, :asin, :acos, :atan, :asinh, :acosh, :atanh)
     rule = getfield(TS, TS._dict_unary_ops[op][1])
     msg = "The series for $op(x) diverges at x = ±1"
-    @eval @inline function (j::Jet{T})(k, n::Int, ::typeof($op), a::Taylor1{T}) where {T}
-        check_order(j, a)
-        if $op in (asin, acos, acosh, atanh) && abs(a[0]) == 1
+    @eval @inline function (j::Jet)(k, n::Int, ::typeof($op), a::Taylor1{T}) where {T}
+        check_order(j, a, k)
+        if $op in (asin, acos, acosh, atanh) && abs(TS.constant_term(a[0])) == 1
             throw(DomainError(a[0], $msg))
         end
-        c = temporary!(j, k, n+1)
-        $rule(c, a, temporary!(j, k, n+2), k)
+        c = temporary!(j, k, n+1, T)
+        $rule(c, a, temporary!(j, k, n+2, T), k)
         return c, n+2
     end
 end
@@ -133,11 +170,11 @@ for (sine, cosine, both, rule) in (
     (sinpi, cospi, sincospi, TS.sincospi!),
     (sinh, cosh, TS.sinhcosh, TS.sinhcosh!),
 )
-    @eval @inline function (j::Jet{T})(
+    @eval @inline function (j::Jet)(
         k, n::Int, f::Union{typeof($sine),typeof($cosine),typeof($both)}, a::Taylor1{T},
     ) where {T}
-        check_order(j, a)
-        s, c = temporary!(j, k, n+1), temporary!(j, k, n+2)
+        check_order(j, a, k)
+        s, c = temporary!(j, k, n+1, T), temporary!(j, k, n+2, T)
         $rule(s, c, a, k)
         return (f === $sine ? s : f === $cosine ? c : (s, c)), n+2
     end
@@ -149,11 +186,19 @@ end
 Use the expansion of `atan(y/x)` when the constant term of `x` is nonzero.
 As in TaylorSeries, the quadrant affects only the constant term.
 """
-@inline function (j::Jet{T})(k, n::Int, ::typeof(atan), y::Taylor1{T}, x::Taylor1{T}) where {T}
+@inline function (j::Jet)(k, n::Int, ::typeof(atan), y::Taylor1{T}, x::Taylor1{T}) where {T}
     q, m = j(k, n, /, y, x)
     c, m = j(k, m, atan, q)
     iszero(k) && (c[0] = atan(y[0], x[0]))
     return c, m
+end
+
+# In jet transport the sign depends on the constant term of the polynomial.
+@inline function (j::Jet)(k, n::Int, ::typeof(abs), a::Taylor1)
+    a0 = TS.constant_term(a[0])
+    a0 > 0 && return j(k, n, +, a)
+    a0 < 0 && return j(k, n, -, a)
+    throw(DomainError(a0, "abs(x) is not differentiable at x = 0"))
 end
 
 # For real coefficients abs2(a) and a^2 use the same recursion.
@@ -174,21 +219,58 @@ end
 Compute the coefficient of order `k` of `a^r` for real `r`. The square
 uses a shorter recursion relation and requires no auxiliary expansion.
 """
-@inline function (j::Jet{T})(
+@inline function (j::Jet)(
     k, n::Int, ::typeof(^), a::Taylor1{T}, r::Real; dest = nothing,
 ) where {T}
-    check_order(j, a)
-    c = isnothing(dest) ? temporary!(j, k, n+1) : dest
-    if r == 2
+    check_order(j, a, k)
+    c = isnothing(dest) ? temporary!(j, k, n+1, T) : dest
+    if T <: AbstractFloat && r == 2
         @inline TS.sqr!(c, a, zero(T), k)
         return c, n+1
     end
-    if iszero(a[0]) && !(isinteger(r) && r >= 0)
-        throw(DomainError(a[0], "Power requires a nonzero constant term"))
+    if iszero(TS.constant_term(a[0]))
+        isinteger(r) && r >= 0 ||
+            throw(DomainError(a[0], "Power requires a nonzero constant term"))
+        # The recursion for a^r divides by the leading coefficient. In jet
+        # transport that coefficient can be nonzero with zero constant term.
+        # In this case compute the integer power by successive squaring.
+        if !(T <: AbstractFloat) && r > 2
+            m = Int(r)
+            b = a
+            n += 1  # reserve c for the last product
+            # Read the binary digits of m after the leading one.
+            for i in (ndigits(m, base = 2)-2):-1:1
+                b, n = j(k, n, *, b, b)
+                if isodd(m >> i)
+                    b, n = j(k, n, *, b, a)
+                end
+            end
+            if isodd(m)
+                b, n = j(k, n, *, b, b)
+                TS.mul!(c, b, a, k)
+            else
+                TS.mul!(c, b, b, k)
+            end
+            return c, n
+        end
     end
-    # For scalar coefficients the recursion for a^r uses the previous
-    # coefficients of a and c only. The auxiliary expansion can be shared.
-    @inline TS.pow!(c, a, j.aux, r, k)
+    # The auxiliary expansion must have the same coefficient type as a.
+    aux = j.aux
+    if !(aux isa Taylor1{T})
+        aux = temporary!(j, k, n+2, T)
+        n += 1
+    end
+    # Inlining helps scalar arithmetic. For jet transport let TaylorSeries
+    # choose the recursion, including that for the square.
+    if T <: AbstractFloat
+        @inline TS.pow!(c, a, aux, r, k)
+    elseif T <: TaylorN && r isa Integer && r < 0
+        # As in TaylorSeries, use the real power recurrence for negative
+        # exponents. The integer power of a TaylorN uses repeated squaring.
+        TS.pow!(c, a, aux, float(r), k)
+    else
+        TS.pow!(c, a, aux, r, k)
+    end
     return c, n+1
 end
 

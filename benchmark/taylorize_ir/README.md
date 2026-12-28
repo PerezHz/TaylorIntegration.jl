@@ -60,9 +60,10 @@ signature. The distinction between primitive and derived rules follows
   allocation. For the remaining orders we ask Julia to insert the body
   of the equations directly into the loop (inlining). These orders reuse
   the storage and update the state directly with `solcoeff!`. At the end
-  of the step, `copyto!` copies orders 0 through `degree-1` of each
-  derivative to `dx`.
-  This keeps `dx` and `x` separate even for assignments such as `dx[1] = x[2]`.
+  of the step it copies orders 0 through `degree-1` of each derivative
+  to `dx`. For `TaylorN` coefficients it uses `TaylorSeries.identity!`
+  to copy the coefficients of each polynomial. This keeps `dx` and `x`
+  separate even for assignments such as `dx[1] = x[2]`.
 
 For example, `force(q) = -sin(q)` uses `tmp[n+1]` and `tmp[n+2]` for the sine
 and cosine, and `tmp[n+3]` for the negation. The offset is a local variable
@@ -106,10 +107,11 @@ j = TI._allocate_jetcoeffs!(Val(f), t, x, dx, p)
 
 ## Scope
 
-This is an experiment for real scalar and vector equations with the same
-floating-point type for time and state. Tests and measurements use Float64.
+Use a floating-point type for the time. The initial condition can be a
+real number, a `TaylorN` polynomial or a vector of either type. For jet
+transport, use the same order and variables for all the polynomials.
 The equations must assign every derivative and leave the state and
-parameters unchanged.
+parameters unchanged. Use serial loops within the equations of motion.
 
 | Operations | Functions |
 |:--|:--|
@@ -275,7 +277,14 @@ order 28, absolute tolerance 1e-18, a reusable cache, no dense output and
 compares time and state arrays before reporting the results. Ratios use
 the time for the exported macro as the denominator.
 
-The `tmp` column gives the number of Taylor expansions in `j.tmp`.
+Append `--jet-transport` to compare the exported macro and the IR macro on
+six of these examples with `TaylorN` initial conditions. Each coordinate
+has an independent variation of size 1e-4, with terms through order two.
+This option skips the earlier prototype and checks both solutions against
+generic integration.
+
+The `tmp` column counts the temporary Taylor expansions for both the
+dependent variables and the time.
 It excludes the state, the derivatives and the shared auxiliary expansion.
 A dash indicates a method that does not use `j.tmp`.
 
@@ -310,8 +319,16 @@ prototypes call the serial method of `NEOs.newtonian!` with the same
 dynamical parameters and the same two rules in [neos_model.jl](neos_model.jl).
 These rules let NEOs select the ephemeris segment and evaluate each
 component only at order zero, since the shift computes all coefficients
-at once. They use internal functions of NEOs.jl. The driver also compares
-the time and state arrays with `parse_eqs = false`.
+at once. They use internal functions of NEOs.jl. The driver also measures
+`jetcoeffs!` separately and compares the state and derivative coefficients
+at the initial epoch and the time and state arrays with `parse_eqs = false`.
+
+Append `--jet-transport` after the path to NEOs.jl to run both directions
+with `TaylorN` and `NEOs.Taylor1S` initial conditions. For `TaylorN` we
+vary all six coordinates independently up to order two. For `Taylor1S`
+we vary all coordinates along a single direction up to order four.
+In each case we multiply the variations by 1e-8. The earlier prototype
+is omitted. As above, use `--reverse` to reverse the order of the methods.
 
 ### PlanetaryEphemeris.jl
 
@@ -377,36 +394,83 @@ We made the following substitutions in separate copies of the packages.
   We allowed the cache in `PropagationBuffer` to use either type of
   auxiliary variables. For asteroid 2023 DW at order 15 the coefficients
   and the five steps of a propagation over 0.1 years agreed exactly with
-  the default method for all four models.
+  the default method for all four models. We repeated this check with
+  `TaylorN` of order two in six variables (nine for `nongravs!`) and
+  `Taylor1S` of order four. In all eight cases `PropagationBuffer` used
+  the IR method and the coefficients and solutions agreed exactly.
 
-For jet transport, the time has scalar coefficients while the state
-has Taylor expansions as coefficients. With the original methods still
-available, NEOs used those methods for `TaylorN` and `Taylor1S`. With
-only the experimental macro applied to `newtonian!`, both cases used
-the default method. The tests in [test/taylorize_ir.jl](../../test/taylorize_ir.jl)
-also check the warning and the result for nested Taylor expansions and
-threaded loops.
+### Jet transport
 
-### Experiments with jet transport and threaded loops
+The time and state can have different coefficient types. For example,
+with `TaylorN{Float64}` initial conditions the dependent variables are of
+type `Taylor1{TaylorN{Float64}}`, while the time and a time shift such as
+`t - 0.25` are of type `Taylor1{Float64}`. The same method of `jetcoeffs!`
+applies in ordinary integration and jet transport. The cache stores the
+temporary expansions of these two types in `tmp` and `times`, respectively.
+They are the same vector when the two coefficient types agree.
 
-In a separate experiment with `newtonian!` we used different types for
-the time and the dependent variables. We obtained the temporary expansions
-from `zero(x[1])` to retain the order and variables of the initial
-conditions, and used `TaylorSeries.subst!` for the difference between
-the position of a perturbing body and that of the asteroid. To avoid
-sharing coefficients with the state, we used `TaylorSeries.identity!`
-to copy each coefficient of the derivatives. For `Taylor1S` of order 4
-and `TaylorN` of order 2 in six variables we recovered all coefficients
-and the same five steps. This experiment used a single time shift for
-the ephemeris. More general equations can require several shifts, each
-with its own temporary expansion.
+The temporary expansions of the dependent variables are obtained from
+`zero(x[1])` for a system of ODEs. This preserves the variables and order
+of the initial conditions, even when they differ from the defaults.
+A parameter of type `TaylorN` is constant with respect to time. For
+example, in `x' = p*x`, the constant coefficient of the expansion of `p`
+in time is the whole polynomial. A change of variables or order requires
+a new cache.
 
-We also tried one `Threads.@threads` loop with two tasks, each with its
-own temporary expansions. Each iteration assigned a different derivative.
-The coefficients and solutions agreed with those of the serial loop for
-16 and 2,048 equations. Starting the tasks at every order required 208
-allocations per call to `jetcoeffs!` at order 16. Neither experiment
-changes the types or loops supported by the macro in the package.
+We ran [benchmarks.jl](benchmarks.jl) with `--jet-transport` on Julia
+1.13.2 with one thread, TaylorSeries 0.23.6 and IRTools 0.4.27. Each
+pair gives the median time in μs for a preallocated solve after compilation,
+first in the order of the columns and then with `--reverse` in a fresh
+process. Both macros used their specialized methods. All step times and
+solutions agreed exactly with generic integration.
+
+| Problem | Steps | Exported `@taylorize` | IR |
+|:--|--:|--:|--:|
+| Riccati | 14 | 160.88 / 159.67 | 162.79 / 163.04 |
+| Pendulum | 105 | 1681.42 / 1656.88 | 1707.79 / 1717.58 |
+| Lorenz | 35 | 1130.54 / 1143.56 | 1159.81 / 1140.88 |
+| Kepler | 39 | 3328.54 / 3358.25 | 3339.58 / 3359.85 |
+| Kepler loops | 39 | 3491.58 / 3467.35 | 3403.29 / 3338.67 |
+| Restricted three-body problem | 141 | 23645.31 / 23481.96 | 22904.75 / 22804.12 |
+
+The median ratio of the IR time to the time with the exported macro was
+1.008 and 0.999 in the two runs. Allocations per solve agreed for the
+first five problems. For the restricted three-body problem they decreased
+from 50,784 to 3,408.
+
+For the one-year propagation of asteroid 2023 DW we ran [neos.jl](neos.jl)
+with `--jet-transport` in both orders. The reference was the method of
+`jetcoeffs!` generated by the exported macro and shipped with NEOs 0.46.3.
+The table gives median times in ms after compilation. Both methods took
+36 steps forwards and 42 backwards and agreed exactly with the default
+method in both directions.
+
+| Coefficients | Direction | NEOs.jl | IR | Allocations in NEOs.jl | Allocations with IR |
+|:--|:--|--:|--:|--:|--:|
+| `TaylorN` | Forwards | 20.272 / 20.623 | 19.439 / 19.703 | 1368 | 1332 |
+| `TaylorN` | Backwards | 23.280 / 24.159 | 22.602 / 23.217 | 1591 | 1549 |
+| `Taylor1S` | Forwards | 1.569 / 1.530 | 1.569 / 1.605 | 36 | 0 |
+| `Taylor1S` | Backwards | 1.811 / 1.799 | 1.856 / 1.813 | 43 | 1 |
+
+Cache initialization used 1,381,232 bytes instead of 2,854,416 for
+`TaylorN`, and 386,896 bytes instead of 495,152 for `Taylor1S`. After
+initialization a call to `jetcoeffs!` alone made one allocation of 160
+bytes with the NEOs.jl method and none with the IR method for both types.
+
+### Threaded loops
+
+In a separate experiment we tried one `Threads.@threads` loop with two
+tasks, each with its own temporary expansions. Each iteration assigned
+a different derivative. The coefficients and solutions agreed with those
+of the serial loop for 16 and 2,048 equations. Starting the tasks at every
+order required 208 allocations per call to `jetcoeffs!` at order 16.
+With the same equations and the exported `@taylorize` on Julia 1.13.2
+with two threads, the threaded loop also required 208 allocations and
+the serial loop required none, for both sizes.
+The IR macro still uses the default method for threaded loops and for
+initial conditions of type `Taylor1`. The tests in
+[test/taylorize_ir.jl](../../test/taylorize_ir.jl) check the warning and
+the result in both cases.
 
 ## Measurements with the macro in TaylorIntegration.jl
 

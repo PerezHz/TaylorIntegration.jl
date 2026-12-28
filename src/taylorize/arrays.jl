@@ -208,10 +208,8 @@ Store `v` in `a[I...]` and return `a` and the updated `n`. For a real number
 use a constant Taylor expansion of the same order as the dependent variables.
 """
 @inline function store!(j::Jet{T}, k, n, a, v, I::Vararg{Any,N}) where {T,N}
-    if v isa Real
-        c = temporary!(j, k, n+1)
-        TS.identity!(c, convert(T, v), k)
-        return setindex!(a, c, I...), n+1
+    if v isa Number && !(v isa Taylor1{T})
+        v, n = expansion!(j, k, n, v)
     end
     return setindex!(a, v, I...), n
 end
@@ -230,7 +228,7 @@ As in `fill`, all entries in the last case refer to the same expansion.
     k, n::Int, f::Union{typeof(zeros),typeof(ones)}, ::Type{Taylor1{T}}, dims::Vararg{Int,N},
 ) where {T,N}
     a = workspace!(j, k, dims)
-    v = f === zeros ? zero(T) : one(T)
+    v = f === zeros ? zero(TS.numtype(j.time)) : one(TS.numtype(j.time))
     for i in eachindex(a)
         _, n = store!(j, k, n, a, v, i)
     end
@@ -385,7 +383,7 @@ function reduce_terms(j, k, n, f::F, op::G, a, lo, hi, block) where {F,G}
     for i in lo+1:hi
         v, n = apply(j, k, n, f, a[i])
         if op === (+) && reuse && v isa typeof(s)
-            check_order(j, v)
+            check_order(j, v, k)
             TS.add!(s, s, v, k)
         else
             result = j(k, n, op, s, v)
@@ -414,7 +412,7 @@ If `f` is given, apply it to each element before adding or multiplying.
     if isempty(a)
         f === identity || f === abs2 || return (mapreduce(f, op, a), n)
         c = temporary!(j, k, n+1)
-        TS.identity!(c, operation === (+) ? zero(T) : one(T), k)
+        operation === (+) ? TS.zero!(c, k) : TS.one!(c, k)
         return c, n+1
     end
     block = IndexStyle(a) isa IndexLinear ? Base.pairwise_blocksize(f, op) : length(a)

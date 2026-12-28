@@ -344,12 +344,34 @@ ref = taylorinteg(pendula!, x0, 0.0, 10.0, 25, 1e-18, n; parse_eqs = false)
 maximum(abs.(sol.x .- ref.x))
 ```
 
+We can use the same equations for jet transport. For a single pendulum,
+let `u` and `v` denote variations of the initial angle and angular velocity,
+respectively. The following integration gives the Taylor expansion of the
+solution in these two variables up to order two.
+
+```@example taylorize_ir
+u, v = variables(JetSpace(order = 2, variables = [:u, :v]))
+q0 = [1.3 + u, v]
+cache = TaylorIntegration.init_cache(Val(false), 0.0, q0, 500, 25, pendula!, 1)
+@assert cache.parse_eqs === Val(true)
+@assert cache.rv isa TaylorIntegration.TaylorizeIR.Jet
+jet = taylorinteg(pendula!, q0, 0.0, 10.0, 25, 1e-18, 1)
+@assert constant_term.(jet.x[end, :]) ≈ sol.x[end, [1, 3]]
+jet.x[end, 1]
+```
+
+Here the Taylor expansion of the time has coefficients of type `Float64`.
+The coefficients of the dependent variables are of type `TaylorN{Float64}`.
+The temporary expansions used to compute the solution have the same
+variables and order in `u` and `v` as the initial conditions.
+
 Some considerations when using this version of the macro follow.
 
-- Use the same floating-point type for the time and the initial conditions.
-  The initial condition can be a number or a vector. For jet transport,
-  where the initial conditions are themselves Taylor expansions, use the
-  `@taylorize` exported by TaylorIntegration.jl.
+- Use a floating-point type for the time. For jet transport, use the same
+  variables and order for all the `TaylorN` polynomials. The macro also
+  works with real coefficients such as `Taylor1S` from NEOs.jl, which
+  represents a Taylor polynomial in one variable. For initial conditions
+  of type `Taylor1` use the `@taylorize` exported by TaylorIntegration.jl.
 - At each step the equations must perform the same operations on the same
   variables at every order. A condition may depend on a parameter or on
   `constant_term(x[i])`. The number of iterations of a loop may change

@@ -4,7 +4,7 @@ include("problems.jl")
 
 # Load a second revision of the prototype in isolation, if requested.
 module Previous
-if haskey(ENV, "TAYLORIZE_IR_BASELINE")
+if haskey(ENV, "TAYLORIZE_IR_BASELINE") && !("--jet-transport" in ARGS)
     include(abspath(ENV["TAYLORIZE_IR_BASELINE"]))
     import .TaylorizeIR: @taylorize
     include("../problems.jl")
@@ -18,11 +18,23 @@ end
 include("measure.jl")
 
 for (label, f, g, x, p, tf) in problems()
+    if "--jet-transport" in ARGS
+        # Use the examples for which both macros generate a specialized method.
+        f in (Parsed.scalar_riccati, Parsed.bench_pendulum!, Parsed.lorenz!,
+            Parsed.kepler1!, Parsed.kepler2!, Parsed.pcr3bp!) || continue
+        sp = JetSpace(order=2, variables=[Symbol(:δ, i) for i in 1:length(x)])
+        δ = 1e-4 .* variables(sp)
+        x = x isa Number ? x + only(δ) : x + δ
+    end
     variants = if isdefined(Previous, :TaylorizeIR)
         (current = f, previous = getfield(Previous, nameof(g)), ir = g)
     else
         (current = f, ir = g)
     end
     parsed = !(f in (Parsed.nested!, Parsed.nbody!, Parsed.kuramoto!))
-    compare(label, variants, x, p, tf; parsed)
+    sol = compare(label, variants, x, p, tf; parsed)
+    if "--jet-transport" in ARGS
+        ref = taylorinteg(f, x, 0.0, tf, 28, 1e-18, p; parse_eqs=false, dense=false)
+        @assert sol.t == ref.t && sol.x == ref.x
+    end
 end

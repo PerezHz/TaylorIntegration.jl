@@ -6,7 +6,10 @@
 Return `true` if all the Taylor coefficients of `a` are known at order zero.
 For an array, tuple or named tuple of parameters, check each entry.
 """
-@inline complete(j, a::Taylor1) = a === j.time || any(p -> first(p) === a, j.complete)
+@inline function complete(j::Jet{T}, a::Taylor1) where {T}
+    known = a isa Taylor1{T} ? j.complete : j.shifts
+    return a === j.time || any(p -> first(p) === a, known)
+end
 @inline complete(j, params::Union{Tuple,NamedTuple,AbstractArray}) =
     all(x -> complete(j, x), params)
 @inline complete(j, x) = isbits(x)
@@ -41,7 +44,12 @@ Taylor expansion of `x`. As in TaylorSeries, the default type is `Float64`.
     c = temporary!(j, k, n+1)
     # A call to jetcoeffs! may have changed the initial conditions.
     TS.zero!(c)
-    if x isa Type
+    if x isa TaylorN
+        check_order(j, x)
+        TS.identity!(c[0], x)
+    elseif x isa Type && T <: TaylorN
+        degree > 0 && TS.one!(c[1], 0)
+    elseif x isa Type
         degree > 0 && (c[1] = one(T))
     else
         c[0] = x
@@ -110,9 +118,9 @@ function (j::Jet{T})(
         saved = temporary!(j, k, n)
         if iszero(k)
             check_order(j, c)
-            copyto!(saved.coeffs, c.coeffs)
+            TS.identity!(saved, c)
         else
-            copyto!(c.coeffs, saved.coeffs)
+            TS.identity!(c, saved)
         end
     end
     return nothing, n
@@ -133,7 +141,7 @@ function (j::Jet{T})(
         complete(j, shift) && complete(j, x) ||
             throw(ArgumentError("A delayed evaluation needs complete Taylor expansions"))
     end
-    linear = iszero(k) && j.degree > 0 && findlast(shift) <= 1
+    linear = T <: Real && iszero(k) && j.degree > 0 && findlast(shift) <= 1
     for i in eachindex(x)
         c = temporary!(j, k, n+i)
         if iszero(k)

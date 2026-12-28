@@ -13,11 +13,11 @@ using PrecompileTools: @compile_workload
 import IRTools
 using IRTools: @dynamo, IR, Variable
 import ..TaylorIntegration as TI
-using ..TaylorIntegration: Taylor1, order
+using ..TaylorIntegration: Taylor1, TaylorN, order
 const TS = TI.TaylorSeries
 
 """
-    Jet(t, rhs)
+    Jet(t, rhs, x = t)
     (j::Jet)(k, n, f, args...)
 
 Auxiliary variables for the computation of the Taylor coefficients of the
@@ -25,6 +25,11 @@ solution. Successive evaluations in a loop have separate entries in `tmp`.
 A sum or difference may reuse a temporary expansion. Powers and evaluation
 at a shifted time share the auxiliary expansion `aux`. For a system of ODEs,
 `rhs` holds the Taylor expansions of the right-hand side.
+
+For jet transport the coefficients of the dependent variables can have a
+different type from those of the time. The expansion `x` determines the
+order and variables of these coefficients. At each order `ntime` counts
+the temporary expansions of the time type stored in `times`.
 
 `arrays` holds the temporary arrays in the order in which the equations
 create them. At each order `used` counts the arrays used so far.
@@ -35,9 +40,11 @@ order. The first two entries of the returned tuple are the result and
 the updated value of `n`. The methods for array constructors also return
 information on the assignments to the array.
 """
-mutable struct Jet{T} <: TI.AbstractRetAlloc{Taylor1{T}}
+mutable struct Jet{T,S} <: TI.AbstractRetAlloc{Taylor1{T}}
     const degree::Int
     const tmp::Vector{Taylor1{T}}
+    const times::Vector{Taylor1{S}}
+    ntime::Int
     const aux::Taylor1{T}
     const rhs::Vector{Taylor1{T}}
     const arrays::Vector{Array}
@@ -48,44 +55,90 @@ mutable struct Jet{T} <: TI.AbstractRetAlloc{Taylor1{T}}
     # Expansions known to all orders and whether they are still available
     # as initial conditions for a nested call to jetcoeffs!.
     const complete::Vector{Pair{Taylor1{T},Bool}}
-    time::Taylor1{T}
+    const shifts::Vector{Pair{Taylor1{S},Bool}}
+    time::Taylor1{S}
 end
 
-Jet(t, rhs::Vector{Taylor1{T}}) where {T} =
-    Jet(order(t), Taylor1{T}[], zero(t), rhs, Array[], Int[], 0, Base.IdSet{Array}(),
-        Pair{Taylor1{T},Bool}[], t)
+function Jet(t::Taylor1{S}, rhs::Vector{Taylor1{T}}, x::Taylor1{T} = t) where {T,S}
+    tmp = Taylor1{T}[]
+    times = T === S ? tmp : Taylor1{S}[]
+    complete = Pair{Taylor1{T},Bool}[]
+    shifts = T === S ? complete : Pair{Taylor1{S},Bool}[]
+    return Jet(
+        order(t), tmp, times, 0, zero(x), rhs, Array[], Int[], 0, Base.IdSet{Array}(),
+        complete, shifts, t,
+    )
+end
 
 """
-    grow!(j)
+    grow!(tmp, x)
 
 Allocate another temporary Taylor expansion. Keep the allocation separate
 so that inlining the arithmetic operations in the equations of motion
 does not repeat this code for each operation.
 """
-@noinline function grow!(j::Jet{T}) where {T}
-    push!(j.tmp, Taylor1(zero(T), j.degree))
-    return last(j.tmp)
+@noinline function grow!(tmp, x)
+    push!(tmp, zero(x))
+    return last(tmp)
 end
 
 """
-    temporary!(j, k, i)
+    temporary!(j, k, i, U = T)
 
-Return the `i`-th temporary Taylor expansion. Only the evaluation at order
-zero may require additional allocations.
+Return the `i`-th temporary Taylor expansion, with coefficients of type
+`U`. Only the evaluation at order zero may require additional allocations.
 """
-@inline function temporary!(j::Jet, k, i)
-    iszero(k) && i > length(j.tmp) && return grow!(j)
+@inline function temporary!(j::Jet{T,S}, k, i, ::Type{U} = T) where {T,S,U}
+    if T !== S
+        if U === S
+            i = j.ntime += 1
+            iszero(k) && i > length(j.times) && return grow!(j.times, j.time)
+            return j.times[i]
+        end
+        i -= j.ntime
+    end
+    iszero(k) && i > length(j.tmp) && return grow!(j.tmp, j.aux)
     return j.tmp[i]
 end
 
 """
-    check_order(j, a)
+    check_order(j, a, k = 0)
 
 Check the order of `a` before using the in-place methods of TaylorSeries.
 This also applies to Taylor expansions passed as parameters.
 """
-@inline function check_order(j, a::Taylor1)
+@inline function check_order(j::Jet{T,S}, a::Taylor1{U}, k = 0) where {T,S,U}
+    U === T || U === S || throw(ArgumentError("Incompatible coefficient type"))
     order(a) == j.degree || throw(DimensionMismatch("Inconsistent Taylor orders"))
+    if U <: TaylorN && iszero(k)
+        # The order in the initial conditions may differ between coefficients.
+        for c in a.coeffs
+            check_order(j, c)
+        end
+    end
+    return nothing
+end
+
+@inline function check_order(j, a::TaylorN, k = 0)
+    iszero(k) || return nothing
+    x = j.aux[0]
+    x isa TaylorN && TS.space(a) === TS.space(x) && order(a) == order(x) ||
+        throw(DimensionMismatch("Inconsistent Taylor variables or orders"))
+    return nothing
+end
+
+"""
+    reset!(j, t)
+
+Set the time for the new step and discard the list of Taylor expansions
+known to all orders at the previous step.
+"""
+@inline function reset!(j, t)
+    check_order(j, t)
+    j.time = t
+    empty!(j.complete)
+    j.shifts === j.complete || empty!(j.shifts)
+    return nothing
 end
 
 include("rules.jl")
@@ -101,15 +154,16 @@ Evaluate the equations of motion at order zero to allocate the auxiliary
 Taylor expansions and arrays for `jetcoeffs!`.
 """
 function allocate(f::F, t, x::Taylor1{T}, params) where {F,T}
-    j = Jet(t, Taylor1{T}[])
-    j(0, 0, f, x, params, t)
+    j = Jet(t, Taylor1{T}[], x)
+    dx, n = j(0, 0, f, x, params, t)
+    expansion!(j, 0, n, dx)
     return j
 end
 
 function allocate(f::F, t, x, dx, params) where {F}
     # Give the equations their own vector so that dx[i] = x[l] does not
     # replace the expansion used to store the i-th derivative.
-    j = Jet(t, collect(dx))
+    j = Jet(t, collect(dx), first(x))
     j(0, 0, f, j.rhs, x, params, t)
     return j
 end
@@ -135,21 +189,16 @@ one order at a time. At order `k` the temporary expansions in `j` already
 contain the coefficients of orders `0` through `k-1`.
 """
 function coefficients!(f::F, t, x, params::P, j) where {F,P}
-    check_order(j, t)
-    j.time = t
-    empty!(j.complete)
+    reset!(j, t)
     check_order(j, x)
-    count = (0, 0)
+    count = (0, 0, 0)
     for k in 0:j.degree-1
-        j.used = 0
+        j.used = j.ntime = 0
         dx, n = j(k, 0, f, x, params, t)
-        count = check_count(k, (n, j.used), count)
-        if dx isa Real
-            x[k+1] = k == 0 ? dx : zero(dx)
-        else
-            check_order(j, dx)
-            TI.solcoeff!(x, dx, k + 1)
-        end
+        dx, n = expansion!(j, k, n, dx)
+        count = check_count(k, (n, j.used, j.ntime), count)
+        check_order(j, dx, k)
+        TI.solcoeff!(x, dx, k + 1)
     end
     return nothing
 end
@@ -157,9 +206,7 @@ end
 function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
     # Before the first assignment the equations may use constant_term(dx[i]).
     rhs = j.rhs
-    check_order(j, t)
-    j.time = t
-    empty!(j.complete)
+    reset!(j, t)
     indices = eachindex(x, dx, rhs)
     for i in indices
         check_order(j, x[i])
@@ -169,25 +216,33 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
     # Separate the first evaluation, which may grow tmp, from the remaining
     # orders. Only the latter are repeated in the inner loop.
     iszero(j.degree) && return nothing
-    j.used = 0
+    j.used = j.ntime = 0
     _, n = j(0, 0, f, rhs, x, params, t)
-    count = (n, j.used)
+    count = (n, j.used, j.ntime)
     for i in indices
         check_order(j, rhs[i])
         TI.solcoeff!(x[i], rhs[i], 1)
     end
     for k in 1:j.degree-1
-        j.used = 0
+        j.used = j.ntime = 0
         _, n = @inline j(k, 0, f, rhs, x, params, t)
-        check_count(k, (n, j.used), count)
+        check_count(k, (n, j.used, j.ntime), count)
         @inbounds for i in indices
-            check_order(j, rhs[i])
+            check_order(j, rhs[i], k)
             TI.solcoeff!(x[i], rhs[i], k + 1)
         end
     end
     # Only the coefficients of orders 0 through degree-1 have been computed.
     for i in indices
-        copyto!(dx[i].coeffs, 1, rhs[i].coeffs, 1, j.degree)
+        # The entries of a TaylorN have their own coefficient arrays.
+        # Keep these independent of the state and temporary expansions.
+        if rhs[i][0] isa TaylorN
+            for k in 0:j.degree-1
+                TS.identity!(dx[i], rhs[i], k)
+            end
+        else
+            copyto!(dx[i].coeffs, 1, rhs[i].coeffs, 1, j.degree)
+        end
     end
     return nothing
 end
@@ -202,7 +257,9 @@ the arguments are known, Julia provides an intermediate representation
 (IR) of the equations of motion. The calls in these equations, including
 those in other functions, are used to compute the Taylor coefficients.
 
-The time and initial conditions must have the same floating-point type.
+Use a floating-point type for the time. For jet transport, the initial
+conditions can be TaylorN polynomials or real numbers such as Taylor1S
+from NEOs.jl. The order and variables of the polynomials must agree.
 Use `parse_eqs = false` to check the solution with the default method.
 """
 macro taylorize(ex)
@@ -226,12 +283,12 @@ macro taylorize(ex)
     vars = n == 3 ? (:x,) : (:x, :dx)
     return quote
         $(esc(ex))
-        function TI._allocate_jetcoeffs!(::Val{$f}, t::Taylor1{T}, $(args...),
-                params) where {T<:AbstractFloat}
+        function TI._allocate_jetcoeffs!(::Val{$f}, t::Taylor1{S}, $(args...),
+                params) where {S<:AbstractFloat,T<:Union{Real,TaylorN{S}}}
             return allocate($f, t, $(vars...), params)
         end
-        function TI.jetcoeffs!(::Val{$f}, t::Taylor1{T}, $(args...), params::P,
-                rv::Jet{T}) where {T<:AbstractFloat,P}
+        function TI.jetcoeffs!(::Val{$f}, t::Taylor1{S}, $(args...), params::P,
+                rv::Jet{T,S}) where {S<:AbstractFloat,T<:Union{Real,TaylorN{S}},P}
             return coefficients!($f, t, $(vars...), params, rv)
         end
     end

@@ -13,7 +13,13 @@ function measure(f::F, x, p, tf, order, abstol) where {F}
     setup = @benchmark TI.init_cache(Val(false), 0.0, $x, 1000, $order, $f, $p) samples=101 evals=1 seconds=0.5
     solve = @benchmark taylorinteg!(Val(false), $f, $x, 0.0, $tf, $abstol, $cache, $p;
         copy_solution = Val(false)) samples=2001 evals=1 seconds=1
-    tmp = hasproperty(cache.rv, :tmp) ? string(length(cache.rv.tmp)) : "-"
+    tmp = if cache.rv isa TaylorizeIR.Jet && cache.rv.times !== cache.rv.tmp
+        string(length(cache.rv.tmp) + length(cache.rv.times))
+    elseif hasproperty(cache.rv, :tmp)
+        string(length(cache.rv.tmp))
+    else
+        "-"
+    end
     return (; sol, specialized, ir = cache.rv isa TaylorizeIR.Jet, tmp, setup = median(setup), solve = median(solve))
 end
 
