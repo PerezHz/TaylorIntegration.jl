@@ -396,12 +396,6 @@ Some considerations when using this version of the macro follow.
   than the computation. With `:greedy` the groups may change from one
   order to the next, so the integrator uses the default method of
   `jetcoeffs!`.
-- In some cases a single call computes all the Taylor coefficients at
-  order zero. For instance, the evaluation of an ephemeris at a shifted
-  time gives the coefficients at all orders. If this is the only
-  operation in a threaded loop, the method can omit the loop at the
-  remaining orders. This requires a rule for the function being called.
-  A loop which also computes a derivative still runs at each order.
 - If a method of `jetcoeffs!` for a second system of ODEs is called within
   the equations, use separate arrays of Taylor expansions and separate
   auxiliary variables. All the coefficients of the initial conditions,
@@ -413,3 +407,32 @@ Some considerations when using this version of the macro follow.
   integrations. If the method cannot be used during initialization,
   `taylorinteg` issues a warning and uses `parse_eqs = false`. Always
   check the result, as in the example above.
+
+### Functions evaluated at order zero
+
+In some cases a single call computes all the Taylor coefficients at
+order zero. For instance, the evaluation of an ephemeris at a shifted
+time gives the coefficients at all orders. Suppose that
+`ephemeris!(y, t)` stores the result in `y` and returns `nothing`. We
+can indicate that this function need only be called at order zero with
+
+```julia
+using TaylorIntegration.TaylorizeIR: @order_zero
+@order_zero ephemeris!
+```
+
+If the function returns `y`, use `@order_zero ephemeris! 1` instead.
+The integer gives the position of the argument returned by the
+function. At the remaining orders the call gives the same `y`.
+
+This declaration applies to all positional methods of the function.
+The quantities needed for the computation must be known at order zero
+and the result must remain available throughout the step. In particular,
+we cannot use this declaration for a function which needs the successive
+coefficients of the dependent variables.
+
+The original function is called at order zero, including any threaded
+loops in its definition. If the only operation in a threaded loop is a
+call to such a function, the method of `jetcoeffs!` can also omit the
+loop at the remaining orders. A loop which also computes a derivative
+still runs at each order.

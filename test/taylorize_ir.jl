@@ -3,7 +3,7 @@
 module TestTaylorizeIR
 
 using TaylorIntegration
-using TaylorIntegration.TaylorizeIR: @taylorize
+using TaylorIntegration.TaylorizeIR: @taylorize, @order_zero
 using Test
 
 const TI = TaylorIntegration
@@ -370,6 +370,29 @@ mutable struct ThreadedRates
     calls::Matrix{Int}
 end
 
+@taylorize function captured_rates!(dx, x, p, t)
+    rates = p.rates
+    scale = typeof(rates) === Nothing ? 0.5 : 1.0
+    rate(i) = isnothing(rates) ? scale : rates[i]
+    Threads.@threads for i in eachindex(x)
+        dx[i] = rate(i) * x[i]
+    end
+    return nothing
+end
+
+@testset "Optional parameters in a local function" begin
+    x0 = [0.25, 0.5]
+    p = ThreadedRates([1.0, 2.0], [1, 2], zeros(Int, 2, 2))
+    rv = check_coefficients(captured_rates!, x0, p, 8; threaded = true)
+    arrays = copy(rv.arrays)
+    for rates in (nothing, [2.0, 3.0])
+        p.rates = rates
+        check_coefficients(captured_rates!, x0, p, 8; rv, threaded = true)
+        @test length(arrays) == length(rv.arrays)
+        @test all(a === b for (a, b) in zip(arrays, rv.arrays))
+    end
+end
+
 function set_rate!(rates, t0, i, calls, column)
     isnothing(rates) || (rates[i] = t0 + i)
     return nothing
@@ -412,6 +435,57 @@ end
     end
     dx[1] = x[1]
     return nothing
+end
+
+# Each evaluation gives all the coefficients needed in the step. Use
+# the original threaded loop, including the two assignments in its body.
+function rates!(t0, rates, calls)
+    Threads.@threads for i in eachindex(rates)
+        rates[i] = t0 + i
+        calls[i, 1] += 1
+    end
+    return rates
+end
+
+@order_zero rates! 2
+
+function count_rate!(calls, i)
+    calls[i, 2] += 1
+    return nothing
+end
+
+@order_zero count_rate!
+
+wrong_result!(rates) = copy(rates)
+@order_zero wrong_result! 1
+
+@taylorize function variable_rates!(dx, x, p, t)
+    rates = rates!(constant_term(t), p.rates, p.calls)
+    calls = p.calls
+    Threads.@threads for i in eachindex(x)
+        count_rate!(calls, i)
+        dx[i] = rates[i] * x[i]
+    end
+    return nothing
+end
+
+@testset "Functions evaluated at order zero" begin
+    @test_throws ArgumentError macroexpand(@__MODULE__, :(@order_zero rates! 0))
+    degree = 8
+    x0 = [0.1, 0.2, 0.3]
+    p = ThreadedRates(zeros(3), [1, 2, 3], zeros(Int, 3, 2))
+    rv = check_coefficients(variable_rates!, x0, p, degree; threaded = true)
+    @test_throws ArgumentError rv(0, 0, wrong_result!, p.rates)
+    for t0 in (0.5, 1.5)
+        args = TI.init_expansions(t0, x0, degree)
+        fill!(p.calls, 0)
+        TI.jetcoeffs!(Val(variable_rates!), args..., p, rv)
+        @test all(==(1), p.calls)
+        @test p.rates == t0 .+ p.indices
+        # The result of rates! is available at all subsequent orders.
+        @test all(i -> args[2][i][degree] ≈ x0[i] * p.rates[i]^degree / factorial(degree),
+            eachindex(x0))
+    end
 end
 
 @testset "Threaded loops at order zero" begin

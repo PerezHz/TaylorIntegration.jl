@@ -319,10 +319,11 @@ julia --project=benchmark/taylorize_ir -t 1 -e \
 
 The reference is the method of `jetcoeffs!` shipped with NEOs.jl. The two
 prototypes call the serial method of `NEOs.newtonian!` with the same
-dynamical parameters and the same two rules in [neos_model.jl](neos_model.jl).
-These rules let NEOs select the ephemeris segment and evaluate each
-component only at order zero, since the shift computes all coefficients
-at once. They use internal functions of NEOs.jl. The driver also measures
+dynamical parameters. In [neos_model.jl](neos_model.jl) we use
+`@order_zero` for the evaluation of an ephemeris component, since the
+shift computes all coefficients at once. The earlier prototype uses
+separate methods of `Jet` for the selection of the segment and the
+evaluation of each component. The driver also measures
 `jetcoeffs!` separately and compares the state and derivative coefficients
 at the initial epoch and the time and state arrays with `parse_eqs = false`.
 
@@ -539,18 +540,25 @@ For short loops the tasks check the flag directly before yielding to
 Julia's scheduler. On return from `jetcoeffs!`, including in case of an
 error, all tasks started by the method have finished.
 
-A loop may use a field of the parameters whose type is
+A local function may use a field of the parameters whose type is
 `Union{Nothing,T}`, where `T` is concrete. When Julia constructs the
-function for the loop, the IR method uses the declared type of this
-field. This gives the function the same concrete type for either value
-of the field. The value itself can change from one step to the next.
+function, the IR method uses the declared type of this field. This
+gives the function the same concrete type for either value of the
+field. The value itself can change from one step to the next. This
+also applies to a local function called within a threaded loop.
 
-In [neos_model.jl](neos_model.jl) the method of `Jet` for
-`_evaluate_ephemeris_component!` computes all coefficients at order zero.
-The method of `TaylorizeIR.order_zero_only` indicates that all calls to
-this function can be omitted at higher orders. This requires that the
-function use no temporary Taylor expansions or arrays from `Jet` and
-that its method do nothing at the remaining orders.
+In [neos_model.jl](neos_model.jl) and [neos_latency.jl](neos_latency.jl)
+we use two declarations for the model `nongravs!`.
+
+```julia
+TaylorizeIR.@order_zero NEOs._evaluate_ephemeris_component!
+TaylorizeIR.@order_zero NEOs.t2c_earth! 1
+```
+
+The first function returns `nothing` and the second returns the matrix
+passed as its first argument. The original functions compute all the
+coefficients at order zero. Neither requires temporary Taylor expansions
+or arrays from `Jet`. These declarations are used only in the benchmarks.
 
 The IR method checks for a single such call in a threaded loop over an
 integer range. Its arguments may include an entry of a vector of indices,
@@ -576,6 +584,41 @@ at `9cd61fda` in another checkout. Run the same script with
 `--project` pointing to that environment. The output includes the path
 of TaylorIntegration.jl, the size of the default thread pool and the
 pool of the calling task.
+
+### Functions evaluated at order zero
+
+We compared the declarations above with the methods at `66c22b99` on
+Julia 1.13.2 with two threads in the default pool. We alternated the
+three methods after compilation. The entries give the range of the
+median ratios of the new time to the time of each of the other methods.
+We took the ratio for each repetition, since the timings of successive
+calls could vary considerably.
+
+| Equations | Relative to the exported macro or the NEOs method | Relative to IR at `66c22b99` |
+|:--|--:|--:|
+| 16 independent equations | 0.217–0.229 | 0.934–0.949 |
+| 2,048 independent equations | 0.792–0.812 | 1.001–1.003 |
+| `nongravs!`, `Float64` | 0.911–0.916 | 0.992–0.994 |
+| `nongravs!`, `TaylorN` | 0.988–0.998 | 0.997–1.004 |
+
+For [threaded.jl](threaded.jl) we measured `jetcoeffs!` at order 16
+in two runs. For [neos_latency.jl](neos_latency.jl) we measured five
+integration steps at order 15 in three runs with NEOs 0.46.3. Both IR
+methods made 10 allocations (704 bytes) per call to `jetcoeffs!` for
+either type of initial conditions. The method in NEOs made 190
+allocations (17,296 bytes). All coefficients, step times and states
+agreed with those obtained with `parse_eqs = false`.
+
+In separate Julia processes we also timed cache initialization and
+the first integration, including compilation. The following are single
+measurements in seconds. The bytes allocated during cache initialization
+increased by about 250 MB for either type of initial conditions with
+respect to `66c22b99`.
+
+| Initial conditions | NEOs | IR at `66c22b99` | IR with `@order_zero` |
+|:--|--:|--:|--:|
+| `Float64` | 24.71 | 10.64 | 10.53 |
+| `TaylorN` | 39.74 | 18.67 | 18.15 |
 
 ### Optional parameters and threaded loops at order zero
 

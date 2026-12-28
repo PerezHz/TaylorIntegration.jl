@@ -1,6 +1,45 @@
 # This file is part of the TaylorIntegration.jl package; MIT licensed
 
 """
+    TaylorizeIR.@order_zero f!
+    TaylorizeIR.@order_zero f! i
+
+Declare that a call to `f!` computes all the Taylor coefficients at
+order zero. Call `f!` with its original arguments, including any
+threaded loops in its definition. At the remaining orders return
+`nothing`, or the `i`-th argument if `f!` returns that argument.
+
+This applies to all positional methods of `f!`. The arguments needed
+for the computation must be known at order zero and the results must
+remain available throughout the step.
+"""
+macro order_zero(f, i = nothing)
+    isnothing(i) || (i isa Int && i > 0) ||
+        throw(ArgumentError("Expected a positive argument index"))
+    result = isnothing(i) ? nothing : :(args[$i])
+    return quote
+        TaylorizeIR.order_zero_only(::typeof($(esc(f)))) = true
+        @inline function (j::Jet)(k, n::Int, op::typeof($(esc(f))), args...)
+            value = $result
+            if iszero(k)
+                op(args...) === value ||
+                    throw(ArgumentError("Unexpected return value at order zero"))
+            end
+            return value, n
+        end
+    end
+end
+
+"""
+    order_zero_only(f)
+
+Return `true` only if all the methods of `Jet` for `f` compute all orders
+at order zero without using temporary expansions or arrays, and do
+nothing at higher orders. By default evaluate `f` at each order.
+"""
+order_zero_only(f) = false
+
+"""
     expansion!(j, k, n, a)
 
 Write the coefficient of order `k` of `a` as a coefficient of the same

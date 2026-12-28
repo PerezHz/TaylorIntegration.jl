@@ -19,12 +19,53 @@ the elements of a tuple or an array, as in `f(x, a...)`.
     return Core._apply_iterate(iter, apply, (j, k, n, f), args...)
 end
 
+"""
+    capture_types!(ir, expr, args, uses)
+
+Use the declared type of an optional parameter captured by a function.
+Otherwise the type of the function can change between steps.
+"""
+function capture_types!(ir, expr, args, uses)
+    definition(v) = v isa Variable && haskey(ir, v) ? ir[v].expr : nothing
+    ctor = first(expr.args)
+    call = definition(ctor)
+    IRTools.isexpr(call, :call) && call.args[1] === GlobalRef(Core, :apply_type) &&
+        uses[ctor] == 1 || return
+    # Change only the types used to construct this function. An explicit
+    # typeof(x) in the equations must still give the type of the value.
+    for v in @view call.args[3:end]
+        op = definition(v)
+        IRTools.isexpr(op, :call) && length(op.args) == 2 && uses[v] == 1 &&
+            op.args[1] in (GlobalRef(Core, :typeof), GlobalRef(Core, :_typeof_captured_variable)) ||
+            continue
+        x = op.args[2]
+        x in @view(expr.args[2:end]) || continue
+        field = definition(x)
+        IRTools.isexpr(field, :call) && length(field.args) == 3 &&
+            field.args[1] === GlobalRef(Base, :getproperty) && field.args[3] isa QuoteNode ||
+            continue
+        index = findfirst(==(field.args[2]), IRTools.arguments(ir))
+        (isnothing(index) || index > length(args)) && continue
+        P, name = args[index], field.args[3].value
+        isconcretetype(P) && hasfield(P, name) || continue
+        U = fieldtype(P, name)
+        U isa Union && Nothing <: U && isconcretetype(Base.nonnothingtype(U)) || continue
+        ir[v] = Expr(:call, capture_type, U, x, op.args[1])
+    end
+    return nothing
+end
+
+# An overloaded getproperty may return a value of a different type.
+@inline capture_type(U, x, f) = x isa U ? U : f(x)
+
 # IRTools.@dynamo supplies the argument types of j(k, n, f, args...).
 # Retrieve Julia's intermediate representation of f(args...) so that the
 # same method is used with or without the macro, including typed arguments.
 @dynamo function (j::Jet)(args...)
     meta = IRTools.meta(Tuple{args[3:end]...})
-    if meta === nothing || meta.method.module in (Base, Core)
+    # Leave Julia's thread pool queries to Julia. The loop itself has
+    # a method of Jet and its body belongs to the calling module.
+    if meta === nothing || meta.method.module in (Base, Core, Threads)
         call = Expr(:call, [:(args[$i]) for i in 3:length(args)]...)
         return quote
             $(Expr(:meta, :inline))
@@ -55,11 +96,11 @@ end
     for block in IRTools.blocks(ir)
         rhs = nothing
         for (v, st) in block
-            if IRTools.isexpr(st.expr, :call)
+            if IRTools.isexpr(st.expr, :new)
+                capture_types!(ir, st.expr, args, uses)
+            elseif IRTools.isexpr(st.expr, :call)
                 op = st.expr.args
-                if op[1] === GlobalRef(Threads, :threading_run) && length(op) == 3 && op[3] === false
-                    capture_types!(ir, op[2], args)
-                elseif op[1] === GlobalRef(Core, :getfield) && length(op) == 3 &&
+                if op[1] === GlobalRef(Core, :getfield) && length(op) == 3 &&
                         op[2] === f && op[3] isa QuoteNode && isconcretetype(args[3]) &&
                         !ismutabletype(args[3])
                     fields[v] = op[3]

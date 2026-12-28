@@ -7,10 +7,7 @@ const TI = TaylorIntegration
 import TaylorIntegration: TaylorizeIR
 include("neos_model.jl")
 
-@inline function (j::TaylorizeIR.Jet)(k, n::Int, ::typeof(NEOs.t2c_earth!), M, ea, t, zeroq, rv)
-    iszero(k) && NEOs.t2c_earth!(M, ea, t, zeroq, rv)
-    return M, n
-end
+TaylorizeIR.@order_zero NEOs.t2c_earth! 1
 
 const threaded = Threads.threadpoolsize() > 1
 TaylorizeIR.@taylorize nongravs!(dx, x, p, t) = NEOs.nongravs!(Val(threaded), dx, x, p, t)
