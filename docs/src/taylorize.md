@@ -367,11 +367,18 @@ variables and order in `u` and `v` as the initial conditions.
 
 Some considerations when using this version of the macro follow.
 
-- Use a floating-point type for the time. For jet transport, use the same
-  variables and order for all the `TaylorN` polynomials. The macro also
-  works with real coefficients such as `Taylor1S` from NEOs.jl, which
-  represents a Taylor polynomial in one variable. For initial conditions
-  of type `Taylor1` use the `@taylorize` exported by TaylorIntegration.jl.
+- The time is real and the dependent variables can be real or complex.
+  For jet transport in one variable we can use `Taylor1` polynomials
+  as initial conditions. The Taylor expansions in time then have
+  coefficients of type `Taylor1`. Use the same order for all the initial
+  polynomials. This order can differ from the order of the integration.
+  For `TaylorN` polynomials use the same variables as well. The macro
+  also works with real coefficients such as `Taylor1S` from NEOs.jl.
+- With `Taylor1` initial conditions, a polynomial parameter and the
+  expansion of the time can have the same type. For example, in
+  `p * x[1]` the coefficients of the parameter `p` must all be known
+  at order zero. If we replace `p` by the temporary expansion `sin(t)`,
+  the integrator issues a warning and uses the default method.
 - At each step the equations must perform the same operations on the same
   variables at every order. A condition may depend on a parameter or on
   `constant_term(x[i])`. The number of iterations of a loop may change

@@ -627,6 +627,32 @@ end
 @taylorize constant_rate(x, p, t) = p
 @taylorize mixed(x, p, t) = (x + t) / (t + p)
 
+@testset "Complex coefficients" begin
+    z = 0.25 + 0.5im
+    check_coefficients(linear!, [z], im, 12; t0 = 0.0)
+    check_coefficients(power, z, 2, 12; t0 = 0.0)
+    check_coefficients(scalar, z, x -> abs2(x) * x, 12; t0 = 0.0)
+    check_coefficients(scalar, z, x -> abs(x) * x, 12; t0 = 0.0)
+end
+
+@testset "Arrays of derivatives" begin
+    t = Taylor1(Rational{Int}, 5)
+    x = [Taylor1(a, 5) for a in [1.0 2.0; 3.0 4.0]]
+    dx = similar(x)
+    dx[1] = zero(x[1])
+    first_dx = dx[1]
+    rv = TI._allocate_jetcoeffs!(Val(independent!), t, x, dx, nothing)
+    @test size(rv.rhs) == size(x)
+    @test dx[1] === first_dx
+    ref = deepcopy(x)
+    TI.jetcoeffs!(independent!, t, ref, similar(ref), similar(ref), nothing)
+    # The output array need not be the one used to allocate the cache.
+    dx = similar(x)
+    TI.jetcoeffs!(Val(independent!), t, x, dx, nothing, rv)
+    @test x == ref
+    @test all(i -> isassigned(dx, i), eachindex(dx))
+end
+
 @taylorize function shifted!(dx, x, delay, t)
     a = t + delay
     b = t - delay
@@ -713,6 +739,43 @@ end
     @test_throws DimensionMismatch TI._allocate_jetcoeffs!(Val(mixed), t, y, p)
 end
 
+@taylorize function forcing!(dx, x, p, t)
+    dx[1] = sin(t)
+    return nothing
+end
+
+@taylorize function modulated!(dx, x, p, t)
+    dx[1] = sin(t) * x[1]
+    return nothing
+end
+
+@testset "Jet transport with Taylor1" begin
+    ξ = Taylor1(2)
+    q0 = [0.25 + ξ, zero(ξ)]
+    check_coefficients(power, q0[1], 2, 12; t0 = 0.0)
+    check_coefficients(linear!, q0[1:1], 1 + ξ, 12; t0 = 0.0)
+    check_coefficients(forcing!, q0[1:1], nothing, 12; t0 = 0.0)
+    rv = check_coefficients(pendula!, q0, 1, 12; t0 = 0.0)
+    t, x, dx = TI.init_expansions(0.0, q0, 12)
+    TI.jetcoeffs!(Val(pendula!), t, x, dx, 1, rv)
+    saved = deepcopy(dx)
+    x[2][0][1] = 1.0
+    @test dx[1] == saved[1]
+    check_coefficients(pendula!, [0.5 + ξ, ξ], 1, 12; t0 = 0.0, rv)
+    @test dx[2] == saved[2]
+    # A coefficient of a different order requires a new cache.
+    x[1].coeffs[3] = Taylor1(3)
+    @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), t, x, dx, 1, rv)
+
+    # Equal orders do not make a temporary expansion in time a parameter.
+    x0 = [1.0 + Taylor1(6)]
+    t, x, dx = TI.init_expansions(0.0, x0, 6)
+    @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(modulated!), t, x, dx, nothing)
+    cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
+        TI.NonDenseOutput(), 0.0, x0, 100, 6, modulated!, nothing)
+    @test cache.parse_eqs === Val(false)
+end
+
 @static if VERSION >= v"1.11"
     @taylorize function greedy!(dx, x, p, t)
         Threads.@threads :greedy for i in eachindex(x)
@@ -720,21 +783,15 @@ end
         end
         return nothing
     end
-end
 
-@testset "Jet transport and threaded loops with the default method" begin
-    ξ = Taylor1(2)
-    output = TI.NonDenseOutput()
-    cases = ((pendula!, [0.25 + ξ, zero(ξ)], 1),)
-    @static if VERSION >= v"1.11"
-        cases = (cases..., (greedy!, [0.25, 0.5], nothing))
-    end
-    for (f, x0, p) in cases
+    @testset "Threaded loops with the default method" begin
+        output = TI.NonDenseOutput()
+        x0 = [0.25, 0.5]
         cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
-            output, 0.0, x0, 100, 8, f, p)
+            output, 0.0, x0, 100, 8, greedy!, nothing)
         @test cache.parse_eqs === Val(false)
-        sol = taylorinteg!(output, f, x0, 0.0, 0.2, 1e-12, cache, p)
-        ref = taylorinteg(f, x0, 0.0, 0.2, 8, 1e-12, p; parse_eqs = false, dense = false)
+        sol = taylorinteg!(output, greedy!, x0, 0.0, 0.2, 1e-12, cache, nothing)
+        ref = taylorinteg(greedy!, x0, 0.0, 0.2, 8, 1e-12; parse_eqs = false, dense = false)
         @test last(sol.t) == 0.2
         @test sol.t == ref.t
         @test sol.x == ref.x

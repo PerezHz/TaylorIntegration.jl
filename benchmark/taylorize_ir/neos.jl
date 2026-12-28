@@ -9,6 +9,7 @@ include("neos_model.jl")
 module Previous
 # The earlier prototype requires scalar coefficients.
 if haskey(ENV, "TAYLORIZE_IR_BASELINE") && !("--jet-transport" in ARGS)
+    import TaylorIntegration
     include(abspath(ENV["TAYLORIZE_IR_BASELINE"]))
     include("neos_model.jl")
 end

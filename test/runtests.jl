@@ -11,7 +11,7 @@ testfiles = (
     "performance.jl",
     "common.jl",
     "rootfinding.jl",
-    "taylorize.jl",
+    "taylorize_macros.jl",
     "taylorize_ir.jl",
     "interval.jl",
     "aqua.jl",

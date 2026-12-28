@@ -58,13 +58,13 @@ order. The first two entries of the returned tuple are the result and
 the updated value of `n`. The methods for array constructors also return
 information on the assignments to the array.
 """
-mutable struct Jet{T,S} <: TI.AbstractRetAlloc{Taylor1{T}}
+mutable struct Jet{T,S,N} <: TI.AbstractRetAlloc{Taylor1{T}}
     const degree::Int
     const tmp::Vector{Taylor1{T}}
     const times::Vector{Taylor1{S}}
     ntime::Int
     const aux::Taylor1{T}
-    const rhs::Vector{Taylor1{T}}
+    const rhs::Array{Taylor1{T},N}
     const arrays::Vector{Array}
     const lastwrite::Vector{Int}
     used::Int
@@ -75,12 +75,12 @@ mutable struct Jet{T,S} <: TI.AbstractRetAlloc{Taylor1{T}}
     const complete::Vector{Pair{Taylor1{T},Bool}}
     const shifts::Vector{Pair{Taylor1{S},Bool}}
     time::Taylor1{S}
-    const parent::Union{Nothing,Jet{T,S}}
+    const parent::Union{Nothing,Jet{T,S,N}}
     workers::Union{Nothing,Vector{Worker}}
     in_step::Bool
 end
 
-function Jet(t::Taylor1{S}, rhs::Vector{Taylor1{T}}, x::Taylor1{T} = t, parent = nothing) where {T,S}
+function Jet(t::Taylor1{S}, rhs::Array{Taylor1{T}}, x::Taylor1{T} = t, parent = nothing) where {T,S}
     tmp = Taylor1{T}[]
     times = T === S ? tmp : Taylor1{S}[]
     complete = Pair{Taylor1{T},Bool}[]
@@ -131,19 +131,25 @@ This also applies to Taylor expansions passed as parameters.
 @inline function check_order(j::Jet{T,S}, a::Taylor1{U}, k = 0) where {T,S,U}
     U === T || U === S || throw(ArgumentError("Incompatible coefficient type"))
     order(a) == j.degree || throw(DimensionMismatch("Inconsistent Taylor orders"))
-    if U <: TaylorN && iszero(k)
+    if U <: TS.AbstractSeries && iszero(k)
         # The order in the initial conditions may differ between coefficients.
         for c in a.coeffs
-            check_order(j, c)
+            check_coefficient(j, c)
         end
     end
     return nothing
 end
 
-@inline function check_order(j, a::TaylorN, k = 0)
-    iszero(k) || return nothing
+"""
+    check_coefficient(j, a)
+
+Check that the polynomial `a` has the same order and variables as the
+coefficients of the dependent variables.
+"""
+@inline function check_coefficient(j, a)
     x = j.aux[0]
-    x isa TaylorN && TS.space(a) === TS.space(x) && order(a) == order(x) ||
+    typeof(a) === typeof(x) && order(a) == order(x) &&
+        (!(a isa TaylorN) || TS.space(a) === TS.space(x)) ||
         throw(DimensionMismatch("Inconsistent Taylor variables or orders"))
     return nothing
 end
@@ -183,11 +189,28 @@ function allocate(f::F, t, x::Taylor1{T}, params) where {F,T}
 end
 
 function allocate(f::F, t, x, dx, params) where {F}
-    # Give the equations their own vector so that dx[i] = x[l] does not
-    # replace the expansion used to store the i-th derivative.
-    j = Jet(t, collect(dx), first(x))
+    j = Jet(t, Array{eltype(dx)}(undef, size(dx)), first(x))
+    init_rhs!(j, x, dx)
     j(0, 0, f, j.rhs, x, params, t)
     return j
+end
+
+"""
+    init_rhs!(j, x, dx)
+
+Give the equations their own array so that `dx[i] = x[l]` does not replace
+the expansion used to store the i-th derivative. The equations may use
+`constant_term(dx[i])` before the first assignment. Keep the entries
+already assigned and initialize the others, e.g., when `dx = similar(x)`.
+"""
+@inline function init_rhs!(j, x, dx)
+    @inbounds for i in eachindex(x, dx, j.rhs)
+        check_order(j, x[i])
+        isassigned(dx, i) || (dx[i] = zero(x[i]))
+        check_order(j, dx[i])
+        j.rhs[i] = dx[i]
+    end
+    return nothing
 end
 
 """
@@ -226,15 +249,10 @@ function coefficients!(f::F, t, x, params::P, j) where {F,P}
 end
 
 function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
-    # Before the first assignment the equations may use constant_term(dx[i]).
     rhs = j.rhs
     reset!(j, t)
+    init_rhs!(j, x, dx)
     indices = eachindex(x, dx, rhs)
-    for i in indices
-        check_order(j, x[i])
-        check_order(j, dx[i])
-        rhs[i] = dx[i]
-    end
     # Separate the first evaluation, which may grow tmp, from the remaining
     # orders. Only the latter are repeated in the inner loop.
     iszero(j.degree) && return nothing
@@ -256,9 +274,9 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
     end
     # Only the coefficients of orders 0 through degree-1 have been computed.
     for i in indices
-        # The entries of a TaylorN have their own coefficient arrays.
+        # Taylor polynomials have their own coefficient arrays.
         # Keep these independent of the state and temporary expansions.
-        if rhs[i][0] isa TaylorN
+        if rhs[i][0] isa TS.AbstractSeries
             for k in 0:j.degree-1
                 TS.identity!(dx[i], rhs[i], k)
             end
@@ -279,9 +297,9 @@ the arguments are known, Julia provides an intermediate representation
 (IR) of the equations of motion. The calls in these equations, including
 those in other functions, are used to compute the Taylor coefficients.
 
-Use a floating-point type for the time. For jet transport, the initial
-conditions can be TaylorN polynomials or real numbers such as Taylor1S
-from NEOs.jl. The order and variables of the polynomials must agree.
+The coefficients of the time are real and those of the dependent
+variables can be real or complex. For jet transport use Taylor1 or
+TaylorN polynomials of the same order and in the same variables.
 Use `parse_eqs = false` to check the solution with the default method.
 """
 macro taylorize(ex)
@@ -300,17 +318,23 @@ macro taylorize(ex)
     # Only positional arguments distinguish a single ODE from a system.
     n = count(arg -> !Meta.isexpr(arg, :parameters), parts[:fnargs])
     n in (3, 4) || throw(ArgumentError("Expected three or four positional arguments"))
-    args = n == 3 ? (:(x::Taylor1{T}),) :
-        (:(x::AbstractVector{Taylor1{T}}), :(dx::AbstractVector{Taylor1{T}}))
-    vars = n == 3 ? (:x,) : (:x, :dx)
+    if n == 3
+        args = (:(x::Taylor1{T}),)
+        vars = (:x,)
+        dim, dims = 1, ()
+    else
+        args = (:(x::AbstractArray{Taylor1{T},N}), :(dx::AbstractArray{Taylor1{T},N}))
+        vars = (:x, :dx)
+        dim, dims = :N, (:N,)
+    end
     return quote
         $(esc(ex))
         function TI._allocate_jetcoeffs!(::Val{$f}, t::Taylor1{S}, $(args...),
-                params) where {S<:AbstractFloat,T<:Union{Real,TaylorN{S}}}
+                params) where {S<:Real,T<:Number,$(dims...)}
             return allocate($f, t, $(vars...), params)
         end
         function TI.jetcoeffs!(::Val{$f}, t::Taylor1{S}, $(args...), params::P,
-                rv::Jet{T,S}) where {S<:AbstractFloat,T<:Union{Real,TaylorN{S}},P}
+                rv::Jet{T,S,$dim}) where {S<:Real,T<:Number,$(dims...),P}
             return with_workers(rv) do
                 coefficients!($f, t, $(vars...), params, rv)
             end

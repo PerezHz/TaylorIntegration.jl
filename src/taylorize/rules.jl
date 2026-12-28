@@ -40,19 +40,42 @@ nothing at higher orders. By default evaluate `f` at each order.
 order_zero_only(f) = false
 
 """
-    expansion!(j, k, n, a)
+    expansion!(j, k, n, a, coefficient = a isa TaylorN)
 
 Write the coefficient of order `k` of `a` as a coefficient of the same
 type as the dependent variables. This is needed, for example, when a
-derivative depends only on the time or is a constant.
+derivative depends only on the time or is a constant. In a product
+with a dependent variable a polynomial parameter is a coefficient,
+constant with respect to time.
 """
-@inline function expansion!(j::Jet{T}, k, n, a) where {T}
+@inline function expansion!(j::Jet{T}, k, n, a, coefficient = a isa TaylorN) where {T}
     a isa Taylor1{T} && return a, n
     c = temporary!(j, k, n+1)
-    if a isa Taylor1 || a isa TaylorN
-        check_order(j, a, k)
+    if coefficient
+        if iszero(k)
+            check_coefficient(j, a)
+            # A temporary expansion in time may have the same type and
+            # order as a Taylor1 parameter. Its higher coefficients are
+            # still unknown and cannot be used as an initial condition.
+            if a isa Taylor1
+                owner = j
+                while !isnothing(owner)
+                    any(x -> x === a, owner.times) &&
+                        throw(ArgumentError("Expected a polynomial independent of time"))
+                    owner = owner.parent
+                end
+            end
+        end
         TS.identity!(c, a, k)
-    elseif T <: TaylorN
+    elseif a isa Taylor1
+        check_order(j, a, k)
+        if T <: Taylor1
+            TS.zero!(c, k)
+            TS.constant_term!(c[k], convert(TS.numtype(c[k]), a[k]))
+        else
+            TS.identity!(c, a, k)
+        end
+    elseif T <: TS.AbstractSeries
         TS.zero!(c, k)
         iszero(k) && TS.constant_term!(c[0], convert(TS.numtype(c[0]), a))
     else
@@ -62,7 +85,7 @@ derivative depends only on the time or is a constant.
 end
 
 # A time expansion may have scalar coefficients even in jet transport.
-const Operand{T,S} = Union{Taylor1{T},Taylor1{S},Real,T}
+const Operand{T,S} = Union{Taylor1{T},Taylor1{S},TS.NumberNotSeries,T}
 
 # Use the same in-place operations of TaylorSeries as in parse_eqs.jl.
 # Each operation updates the coefficient of order k of its result. An
@@ -76,11 +99,15 @@ for op in (:+, :-, :*, :/)
         # An operation on the parameters alone requires no Taylor expansion.
         !(a isa Taylor1 || b isa Taylor1) && return ($op(a, b), n)
         # Parameters that are Taylor polynomials are constant in time.
-        a isa TaylorN && ((a, n) = expansion!(j, k, n, a))
-        b isa TaylorN && ((b, n) = expansion!(j, k, n, b))
+        if T <: TS.AbstractSeries && (T <: TaylorN || a isa Taylor1{T} || b isa Taylor1{T})
+            a isa T && ((a, n) = expansion!(j, k, n, a, true))
+            b isa T && ((b, n) = expansion!(j, k, n, b, true))
+        end
         a isa Taylor1 && check_order(j, a, k)
         b isa Taylor1 && check_order(j, b, k)
-        U = a isa Union{T,Taylor1{T}} || b isa Union{T,Taylor1{T}} ? T : S
+        # For Taylor1 initial conditions the time can have type T itself.
+        U = a isa Taylor1{T} || b isa Taylor1{T} ||
+            (!(T <: Taylor1) && (a isa Union{T,Complex} || b isa Union{T,Complex})) ? T : S
         if $op === (/) && b isa Taylor1 && iszero(TS.constant_term(b[0]))
             throw(DomainError(b[0], "Division requires a nonzero constant term"))
         end
@@ -90,9 +117,9 @@ for op in (:+, :-, :*, :/)
             b isa Taylor1{S} && ((b, n) = expansion!(j, k, n, b))
         end
         c = isnothing(dest) ? temporary!(j, k, n+1, U) : dest
-        # For TaylorN coefficients the operations on the polynomials can
+        # For polynomial coefficients the operations on the polynomials can
         # take much longer to compile if repeated at every call site.
-        if U <: TaylorN
+        if U <: TS.AbstractSeries
             $rule(c, a, b, k)
         else
             @inline $rule(c, a, b, k)
@@ -247,8 +274,37 @@ end
 end
 
 # For real coefficients abs2(a) and a^2 use the same recursion.
-@inline (j::Jet)(k, n::Int, ::typeof(abs2), a::Taylor1) =
+@inline (j::Jet)(k, n::Int, ::typeof(abs2),
+    a::Taylor1{<:Union{Real,Taylor1{<:Real},TaylorN{<:Real}}}) =
     j(k, n, Base.literal_pow, ^, a, Val(2))
+
+# For complex coefficients use abs2(z) = real(z)^2 + imag(z)^2, as in
+# TaylorSeries. The real expansions have the same type as the time.
+@inline function (j::Jet{Complex{S},S})(
+    k, n::Int, f::Union{typeof(real),typeof(imag)}, a::Taylor1{Complex{S}},
+) where {S}
+    check_order(j, a, k)
+    c = temporary!(j, k, n+1, S)
+    c[k] = f(a[k])
+    return c, n+1
+end
+
+@inline function (j::Jet{Complex{S},S})(
+    k, n::Int, ::typeof(abs2), a::Taylor1{Complex{S}},
+) where {S}
+    x, n = j(k, n, real, a)
+    y, n = j(k, n, imag, a)
+    xx, n = j(k, n, ^, x, 2)
+    yy, n = j(k, n, ^, y, 2)
+    return j(k, n, +, xx, yy)
+end
+
+@inline function (j::Jet{Complex{S},S})(
+    k, n::Int, ::typeof(abs), a::Taylor1{Complex{S}},
+) where {S}
+    r2, n = j(k, n, abs2, a)
+    return j(k, n, sqrt, r2)
+end
 
 # Julia writes a power with a literal integer exponent as a call to literal_pow.
 @inline function (j::Jet)(
@@ -269,7 +325,7 @@ uses a shorter recursion relation and requires no auxiliary expansion.
 ) where {T}
     check_order(j, a, k)
     c = isnothing(dest) ? temporary!(j, k, n+1, T) : dest
-    if T <: AbstractFloat && r == 2
+    if T <: TS.NumberNotSeries && r == 2
         @inline TS.sqr!(c, a, zero(T), k)
         return c, n+1
     end

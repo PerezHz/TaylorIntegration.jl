@@ -4,6 +4,7 @@
 # timing the definitions, since the two macros do their work at different times.
 variant = only(ARGS)
 if variant == "previous"
+    import TaylorIntegration
     include(abspath(ENV["TAYLORIZE_IR_BASELINE"]))
     import .TaylorizeIR: @taylorize
 elseif variant == "ir"

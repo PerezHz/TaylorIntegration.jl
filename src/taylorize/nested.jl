@@ -45,10 +45,10 @@ Taylor expansion of `x`. As in TaylorSeries, the default type is `Float64`.
     c = temporary!(j, k, n+1)
     # A call to jetcoeffs! may have changed the initial conditions.
     TS.zero!(c)
-    if x isa TaylorN
-        check_order(j, x)
+    if x isa TS.AbstractSeries
+        check_coefficient(j, x)
         TS.identity!(c[0], x)
-    elseif x isa Type && T <: TaylorN
+    elseif x isa Type && T <: TS.AbstractSeries
         degree > 0 && TS.one!(c[1], 0)
     elseif x isa Type
         degree > 0 && (c[1] = one(T))

@@ -7,6 +7,7 @@ include("de430_model.jl")
 
 module Previous
 if haskey(ENV, "TAYLORIZE_IR_BASELINE")
+    import TaylorIntegration
     baseline = abspath(ENV["TAYLORIZE_IR_BASELINE"])
     include(baseline)
     model = joinpath(dirname(baseline), "de430_model.jl")
