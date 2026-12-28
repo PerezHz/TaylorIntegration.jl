@@ -11,7 +11,7 @@ const TI = TaylorIntegration
 # Compare the coefficients with those obtained without parsing the equations.
 # The last coefficient of each derivative is not computed by jetcoeffs!.
 function check_coefficients(
-    f::F, x0, p::P, degree; t0 = zero(eltype(x0)), rv = nothing,
+    f::F, x0, p::P, degree; t0 = zero(eltype(x0)), rv = nothing, threaded = false,
 ) where {F,P}
     args = TI.init_expansions(t0, x0, degree)
     ref = TI.init_expansions(t0, x0, degree)
@@ -30,7 +30,10 @@ function check_coefficients(
         TI.jetcoeffs!(f, ref..., p)
         @test args[2] ≈ ref[2]
     end
-    @test (@allocated TI.jetcoeffs!(Val(f), args..., p, rv)) == 0
+    # Threads.@threads allocates tasks on each call.
+    if !threaded
+        @test (@allocated TI.jetcoeffs!(Val(f), args..., p, rv)) == 0
+    end
     return rv
 end
 
@@ -323,11 +326,74 @@ end
     return nothing
 end
 
-@taylorize function threaded!(dx, x, p, t)
+@taylorize function threaded!(dx, x, delay, t)
     Threads.@threads for i in eachindex(x)
-        dx[i] = sin(x[i])
+        dx[i] = sin(x[i] + (t - delay))
     end
     return nothing
+end
+
+@taylorize function threaded_coupled!(dx, x, n, t)
+    a = similar(x, n)
+    b = similar(x)
+    for i in eachindex(x)
+        Threads.@threads :dynamic for j in 1:n
+            a[j] = sin(x[j] - x[i])
+        end
+        b[i] = sum(a)
+    end
+    Threads.@threads :static for i in eachindex(x)
+        dx[i] = b[i]
+    end
+    return nothing
+end
+
+@taylorize function threaded_parameter!(dx, x, p, t)
+    a = p[]
+    Threads.@threads for i in eachindex(x)
+        dx[i] = x[i] * a[i]
+    end
+    return nothing
+end
+
+@testset "Threaded loops" begin
+    output = TI.NonDenseOutput()
+    u, v = variables(JetSpace(order = 2, variables = [:u, :v]))
+    for x0 in ([0.25, 0.5], [0.25 + u, 0.5 + v])
+        cache = @test_logs TI.init_cache(output, 0.0, x0, 100, 12, threaded!, 0.25)
+        @test cache.parse_eqs === Val(true)
+        @test cache.rv isa TI.TaylorizeIR.Jet
+        check_coefficients(threaded!, x0, 0.25, 12; t0 = 0.5, rv = cache.rv, threaded = true)
+        sol = taylorinteg!(output, threaded!, x0, 0.0, 0.5, 1e-14, cache, 0.25)
+        ref = taylorinteg(threaded!, x0, 0.0, 0.5, 12, 1e-14, 0.25;
+            parse_eqs = false, dense = false)
+        @test last(sol.t) == 0.5
+        @test sol.t == ref.t
+        @test sol.x == ref.x
+    end
+
+    # Capturing a parameter which can be nothing should not change the
+    # type of the number of temporary expansions after the loop.
+    p = Ref{Union{Nothing,Vector{Float64}}}([1.0, 0.2])
+    x0 = [0.1, 0.5]
+    rv = check_coefficients(threaded_parameter!, x0, p, 12; threaded = true)
+    t, x, dx = TI.init_expansions(0.0, x0, 12)
+    _, n = @inferred rv(0, 0, threaded_parameter!, rv.rhs, x, p, t)
+    @test n isa Int
+
+    # Successive calls to the same threaded loop share the array a, but
+    # the expansions of the sines must be independent for each i and j.
+    x0 = [0.2, -0.7, -0.1, 0.9, 0.5]
+    cache = @test_logs TI.init_cache(output, 0.0, x0, 100, 12, threaded_coupled!, 1)
+    @test cache.parse_eqs === Val(true)
+    @test cache.rv isa TI.TaylorizeIR.Jet
+    for n in (5, 1, 3)
+        sol = taylorinteg!(output, threaded_coupled!, x0, 0.0, 0.25, 1e-14, cache, n)
+        ref = taylorinteg(coupled!, x0, 0.0, 0.25, 12, 1e-14, n; parse_eqs = false)
+        @test last(sol.t) == 0.25
+        @test sol.t == ref.t
+        @test sol.x == ref.x
+    end
 end
 
 @testset "Type parameters and unsupported operations" begin
@@ -341,7 +407,6 @@ end
     end
     args = TI.init_expansions(0.0, [1.0, 2.0], 8)
     @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(overwrite!), args..., nothing)
-    @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(threaded!), args..., nothing)
     output = TI.NonDenseOutput()
     cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
         output, 0.0, 0.1, 100, 8, unsupported)
@@ -439,13 +504,23 @@ end
     @test_throws DimensionMismatch TI._allocate_jetcoeffs!(Val(mixed), t, y, p)
 end
 
+@static if VERSION >= v"1.11"
+    @taylorize function greedy!(dx, x, p, t)
+        Threads.@threads :greedy for i in eachindex(x)
+            dx[i] = sin(x[i])
+        end
+        return nothing
+    end
+end
+
 @testset "Jet transport and threaded loops with the default method" begin
     ξ = Taylor1(2)
     output = TI.NonDenseOutput()
-    for (f, x0, p) in (
-        (pendula!, [0.25 + ξ, zero(ξ)], 1),
-        (threaded!, [0.25, 0.5], nothing),
-    )
+    cases = ((pendula!, [0.25 + ξ, zero(ξ)], 1),)
+    @static if VERSION >= v"1.11"
+        cases = (cases..., (greedy!, [0.25, 0.5], nothing))
+    end
+    for (f, x0, p) in cases
         cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
             output, 0.0, x0, 100, 8, f, p)
         @test cache.parse_eqs === Val(false)

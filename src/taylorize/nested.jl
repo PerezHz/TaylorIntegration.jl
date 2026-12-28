@@ -8,7 +8,8 @@ For an array, tuple or named tuple of parameters, check each entry.
 """
 @inline function complete(j::Jet{T}, a::Taylor1) where {T}
     known = a isa Taylor1{T} ? j.complete : j.shifts
-    return a === j.time || any(p -> first(p) === a, known)
+    return a === j.time || any(p -> first(p) === a, known) ||
+        (!isnothing(j.parent) && complete(j.parent, a))
 end
 @inline complete(j, params::Union{Tuple,NamedTuple,AbstractArray}) =
     all(x -> complete(j, x), params)

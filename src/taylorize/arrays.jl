@@ -18,6 +18,15 @@ Only at order zero can the number or dimensions of the arrays change.
         a isa Array{S,N} && size(a) == dims && return a
     end
     iszero(k) || error("The number or dimensions of the arrays changed within a step")
+    return grow!(j, i, dims, S)
+end
+
+"""
+    grow!(j, i, dims, S)
+
+Allocate or replace the `i`-th temporary array at order zero.
+"""
+@noinline function grow!(j, i, dims, ::Type{S}) where {S}
     a = Array{S}(undef, dims)
     if i > length(j.arrays)
         push!(j.arrays, a)
@@ -154,7 +163,14 @@ end
 Return `true` if the array `a` or the field `name` of `f` is the vector
 of derivatives or a temporary array allocated by `workspace!`.
 """
-@inline writable(j, a) = a === j.rhs || a in j.owned
+@inline function writable(j, a)
+    a === j.rhs && return true
+    while !isnothing(j)
+        a in j.owned && return true
+        j = j.parent
+    end
+    return false
+end
 
 """
     check_destination(j, a)

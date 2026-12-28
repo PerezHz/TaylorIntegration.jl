@@ -42,7 +42,10 @@ signature. The distinction between primitive and derived rules follows
   Each transformed call receives the order `k` and the number `n` of temporary
   expansions used so far. It returns the result and the updated `n`. Julia
   dispatch selects a TaylorSeries recurrence for a supported operation or
-  applies the transformation to the next helper.
+  applies the transformation to the next helper. The result may be of
+  unknown type, for example if a threaded loop captures a parameter which
+  can be `nothing`. The second entry is always an `Int`. Asserting this
+  type keeps it known to Julia in the rest of the equations.
 * The pass leaves `Core.apply_type` unchanged. Julia uses this call to
   construct types, including the type of a closure. It needs no temporary
   expansions and does not change `n`.
@@ -111,7 +114,7 @@ Use a floating-point type for the time. The initial condition can be a
 real number, a `TaylorN` polynomial or a vector of either type. For jet
 transport, use the same order and variables for all the polynomials.
 The equations must assign every derivative and leave the state and
-parameters unchanged. Use serial loops within the equations of motion.
+parameters unchanged. In a threaded loop, iterations must be independent.
 
 | Operations | Functions |
 |:--|:--|
@@ -330,6 +333,31 @@ we vary all coordinates along a single direction up to order four.
 In each case we multiply the variations by 1e-8. The earlier prototype
 is omitted. As above, use `--reverse` to reverse the order of the methods.
 
+[neos_latency.jl](neos_latency.jl) measures compilation of the larger
+`nongravs!` model for the same asteroid over 0.1 years, with all three
+non-gravitational parameters initially zero. Use `current` for the method
+in NEOs.jl or `ir` for the experimental macro. Append `--jet-transport`
+for order two in nine variables. Use `-t 2` to run the threaded equations.
+Run each case in a fresh Julia process.
+
+```sh
+julia --project=benchmark/taylorize_ir -t 1 -e \
+    'push!(LOAD_PATH, abspath(popfirst!(ARGS))); include("benchmark/taylorize_ir/neos_latency.jl")' \
+    /path/to/NEOs.jl ir --jet-transport
+```
+
+Constructing a `PropagationBuffer` for `NEOs.nongravs!` can already compile
+its method of `jetcoeffs!`. To obtain the same dynamical parameters before
+timing either method we use a function calling the serial equations without
+the macro. We also use this function for the reference integration.
+With two threads the method shipped by NEOs.jl reuses the same tasks at
+successive orders. The IR method follows the `Threads.@threads` loops
+in the equations and starts the tasks again at each order.
+
+The script measures the first call to `init_cache`, the first solve and
+the time spent compiling during both calls. It then checks the coefficients
+and the solution and measures repeated calls to `jetcoeffs!` and `taylorinteg!`.
+
 ### PlanetaryEphemeris.jl
 
 [de430.jl](de430.jl) uses the J2000 initial conditions in PlanetaryEphemeris
@@ -340,7 +368,8 @@ The last column gives the maximum absolute difference in the coefficients.
 
 Add an instantiated environment containing PlanetaryEphemeris to the load
 path. The optional flags `--small` and `--reverse` select the 11-body
-problem and reverse the order of the methods, respectively. The full
+problem and reverse the order of the methods, respectively. Use `--current`
+or `--ir` to time a single method in a fresh Julia process. The full
 problem needs several GiB of memory and can take several minutes to compile.
 
 ```sh
@@ -353,20 +382,33 @@ Both prototypes call the original `PlanetaryEphemeris.DE430!` with the
 rules in [de430_model.jl](de430_model.jl). If a previous revision includes
 its own `de430_model.jl`, keep it next to its `TaylorizeIR.jl` to use the
 corresponding rules. These use the package functions for the inertia and
-rotation matrices and run the body of each threaded loop on one Julia
-thread. This last rule uses an internal function of Julia. The prototype
-compiles the loop bodies separately to reduce compilation time.
+rotation matrices. Earlier prototypes used a separate rule to run the
+threaded loops on a single Julia thread. The IR macro now handles these
+loops directly. Use `-t 2` with `--ir --small` to check two threads.
+
+The rule for `apply` in this benchmark asks Julia to compile the call to
+`DE430!` separately from the loop over the orders. Without it Julia can
+inline the whole system in this loop, even though the same method is
+already needed at order zero. The arithmetic within the equations still
+uses the same rules. This choice only applies to the DE430 benchmark.
 
 The inner expansion for the delayed tidal interactions uses the 11-body
 method of `jetcoeffs!` supplied by PlanetaryEphemeris. The outer expansion
 uses the prototype. No package source files need to be changed.
 
 The `init s` column gives the time in seconds for the first call to
-`init_cache` after computing the reference solution. The `compile s`
+`init_cache`. For the first method this precedes the reference integration,
+which can itself compile some of the methods. The `compile s`
 column gives the portion spent compiling during that call. The timings
 exclude the construction of the parameters and compilation of the
 inner system. Use a fresh Julia process for each comparison of first
 calls since earlier calls may have compiled some of the methods.
+
+To compare with an earlier version of the IR macro in `src`, instantiate
+the benchmark environment in a separate checkout. For NEOs.jl use the
+same `neos_latency.jl` in both runs and change `--project` to point to
+the environment in each checkout. For DE430 keep the `de430_model.jl`
+of each revision, since the rules for threaded loops differ.
 
 ## Checking which methods are used
 
@@ -459,18 +501,103 @@ bytes with the NEOs.jl method and none with the IR method for both types.
 
 ### Threaded loops
 
-In a separate experiment we tried one `Threads.@threads` loop with two
-tasks, each with its own temporary expansions. Each iteration assigned
-a different derivative. The coefficients and solutions agreed with those
-of the serial loop for 16 and 2,048 equations. Starting the tasks at every
-order required 208 allocations per call to `jetcoeffs!` at order 16.
-With the same equations and the exported `@taylorize` on Julia 1.13.2
-with two threads, the threaded loop also required 208 allocations and
-the serial loop required none, for both sizes.
-The IR macro still uses the default method for threaded loops and for
-initial conditions of type `Taylor1`. The tests in
-[test/taylorize_ir.jl](../../test/taylorize_ir.jl) check the warning and
-the result in both cases.
+With the default schedule, `:dynamic` or `:static`, `Threads.@threads`
+divides the iterations into groups. Julia passes the index of the group
+to the function executing the loop body. The IR macro uses this index to
+select the temporary expansions and arrays for each group. A task can
+move between threads without changing its group. The implementation uses
+`Threads.threading_run`, an internal function of Julia, and relies on the
+same partition of the iterations at each Taylor order.
+
+Each call to a threaded loop uses a different temporary array to store
+these auxiliary variables. This is needed, for instance, when a serial
+loop contains a threaded loop. A task can assign entries of an array
+created before the threaded loop. The user must ensure that iterations
+do not modify the same entries. The `:greedy` schedule can change the
+assignment of iterations between orders. Here the integrator issues a
+warning and uses the default method, as for `Taylor1` initial conditions.
+This check takes place before starting the task that supplies the loop
+indices through a `Channel`. Other calls to the same `Channel` constructor
+with a function, a size and keyword arguments are also unsupported.
+
+[threaded.jl](threaded.jl) checks the coefficients of 16 and 2,048
+independent equations against the default method. It compares the two
+macros on the same threaded loop and also measures the serial IR method
+at order 16. The timings exclude compilation.
+
+```sh
+julia --project=benchmark/taylorize_ir -t 2 benchmark/taylorize_ir/threaded.jl
+julia --project=benchmark/taylorize_ir -t 2 benchmark/taylorize_ir/threaded.jl --reverse
+```
+
+We ran the two commands above consecutively on Julia 1.13.2. The table
+gives the two median times per call to `jetcoeffs!` in μs. With two
+threads, both threaded methods made 208 allocations per call. With one
+thread, the IR method executed the loop directly without allocations.
+
+| Equations | Exported `@taylorize`, threaded | IR, serial | IR, threaded |
+|:--|--:|--:|--:|
+| 16 | 86.42, 85.29 | 4.96, 4.46 | 85.29, 85.29 |
+| 2,048 | 967.92, 945.96 | 961.79, 941.71 | 814.21, 830.12 |
+
+### Compilation of large systems
+
+We used Julia 1.13.2 on one thread, TaylorSeries 0.23.6, IRTools 0.4.27,
+NEOs 0.46.3 and PlanetaryEphemeris 0.15.1. The first column of measurements
+uses the methods of `jetcoeffs!` shipped with the respective packages.
+The previous IR method is the one at `9937e2d3`. For DE430 that revision
+used a rule in the benchmark to execute each threaded loop on one thread.
+
+Each entry gives the compilation time in seconds and the median time in
+milliseconds for subsequent integrations with the same cache. For NEOs
+we include compilation during cache initialization and the first solve.
+For DE430 we measure compilation during initialization of the outer system
+only. Each first call used a fresh Julia process. Some runs overlapped
+with tests. The two measurements for the IR method with `TaylorN` give
+an indication of the variation in the timings.
+
+| Problem | Package (s, ms) | IR at `9937e2d3` (s, ms) | IR (s, ms) |
+|:--|--:|--:|--:|
+| NEOs `nongravs!`, real initial conditions | 19.59, 0.553 | 16.60, 0.519 | 14.68, 0.530 |
+| NEOs `nongravs!`, `TaylorN` | 40.93, 35.37 | 73.15, 34.26 | 41.10–44.56, 33.16–37.08 |
+| DE430, 11 bodies | 236.95, 1.338 | 70.51, 1.105 | 50.96, 1.136 |
+
+The IR method gave the same coefficients as the default method for all
+three problems. For NEOs the step times and states agreed exactly. Neither
+IR method allocated in `jetcoeffs!` for NEOs. With `TaylorN` coefficients
+we let Julia decide whether to inline the operations on polynomials. For
+real coefficients we retain the inlining of the arithmetic. Allocating a
+new temporary array also takes place outside the inlined part of the code.
+
+All 18 problems in `benchmarks.jl` gave the same times and states in
+both revisions of the IR macro, with zero allocations per preallocated
+integration. The median of the ratios of solve times to those at
+`9937e2d3` was 1.014.
+
+With two threads the IR method for the 11-body DE430 problem took 48.41 s
+to initialize and 1.397 ms per subsequent step. The largest absolute
+difference in the coefficients was zero. These timings do not include
+the construction of `DE430Params` and do not measure the 354-body problem.
+
+For `nongravs!` we repeated the comparisons with two threads, one
+process at a time. The first two columns give elapsed times for cache
+initialization and the first solve together. We use elapsed time here
+since compilation on different threads can overlap. The last two columns
+give median times for subsequent integrations of five steps.
+
+| Initial conditions | First, NEOs (s) | First, IR (s) | Solve, NEOs (ms) | Solve, IR (ms) |
+|:--|--:|--:|--:|--:|
+| `Float64` | 22.95 | 9.29 | 0.665 | 3.146 |
+| `TaylorN` | 34.68 | 16.75 | 19.19 | 22.08 |
+
+The coefficients, step times and states agreed exactly with the serial
+reference in all four cases. A call to `jetcoeffs!` made 190 allocations
+with the NEOs method and 1,560 with the IR method for either coefficient
+type. The latter count was 30,631 before keeping the type of the offset
+known to Julia. Each order still starts tasks for the six threaded loops.
+For the real initial conditions the serial method was faster with both
+macros. For jet transport the work per iteration was larger and both
+methods benefited from threading.
 
 ## Measurements with the macro in TaylorIntegration.jl
 

@@ -19,14 +19,49 @@ the elements of a tuple or an array, as in `f(x, a...)`.
     return Core._apply_iterate(iter, apply, (j, k, n, f), args...)
 end
 
+"""
+    j(k, n, Threads.threading_run, body, static)
+
+Use the same temporary expansions for each group of iterations of a
+`Threads.@threads` loop at successive orders. Julia passes the index of
+the group to `body`. The thread executing it can change between orders.
+Each call to the loop, including a call within another loop, has its own
+array of auxiliary variables and counts of temporary expansions and arrays.
+"""
+function (j::Jet)(k, n::Int, ::typeof(Threads.threading_run), body::F, static::Bool) where {F}
+    nt = Threads.threadpoolsize()
+    if nt == 1 && Threads.threadpool() === :default
+        return @noinline j(k, n, body, 1)
+    end
+    tasks = workspace!(j, k, (nt,), Tuple{typeof(j),NTuple{3,Int}})
+    Threads.threading_run(static) do i
+        if iszero(k) && !isassigned(tasks, i)
+            tasks[i] = (Jet(j.time, j.rhs, j.aux, j), (0, 0, 0))
+        end
+        local_jet, count = tasks[i]
+        iszero(k) && reset!(local_jet, j.time)
+        local_jet.used = local_jet.ntime = 0
+        _, m = @noinline local_jet(k, 0, body, i)
+        used = (m, local_jet.used, local_jet.ntime)
+        check_count(k, used, count)
+        iszero(k) && (tasks[i] = (local_jet, used))
+        return nothing
+    end
+    return nothing, n
+end
+
+# The greedy scheduler distributes iterations through a channel. An iteration
+# can then use a different expansion at the next order. Stop before starting
+# the task which fills the channel.
+function (j::Jet)(k, n::Int, ::typeof(Core.kwcall), kw::NamedTuple, ::Type{<:Channel},
+        f::Function, size::Integer)
+    throw(ArgumentError("Use the default or static schedule for threaded loops"))
+end
+
 # IRTools.@dynamo supplies the argument types of j(k, n, f, args...).
 # Retrieve Julia's intermediate representation of f(args...) so that the
 # same method is used with or without the macro, including typed arguments.
 @dynamo function (j::Jet)(args...)
-    # Each task in a threaded loop would use the same temporary expansions.
-    if args[3] === typeof(Threads.threading_run)
-        return :(throw(ArgumentError("The equations of motion must use serial loops")))
-    end
     meta = IRTools.meta(Tuple{args[3:end]...})
     if meta === nothing || meta.method.module in (Base, Core)
         call = Expr(:call, [:(args[$i]) for i in 3:length(args)]...)
@@ -126,7 +161,11 @@ end
         end
         pair = insert!(ir, v, call)
         results[v] = pair
-        insert!(ir, v, Expr(:(=), n, Expr(:call, Core.getfield, pair, 2)))
+        # The result of a call may have an unknown type, for example
+        # when a threaded loop captures a parameter which can be nothing.
+        # The offset is always an Int, also for the calls that follow.
+        offset = insert!(ir, v, Expr(:call, Core.getfield, pair, 2))
+        insert!(ir, v, Expr(:(=), n, Expr(:call, Core.typeassert, offset, Int)))
         ir[v] = Expr(:call, Core.getfield, pair, 1)
     end
     for b in IRTools.blocks(ir), br in IRTools.branches(b)

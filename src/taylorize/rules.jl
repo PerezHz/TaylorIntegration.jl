@@ -51,7 +51,13 @@ for op in (:+, :-, :*, :/)
             b isa Taylor1{S} && ((b, n) = expansion!(j, k, n, b))
         end
         c = isnothing(dest) ? temporary!(j, k, n+1, U) : dest
-        @inline $rule(c, a, b, k)
+        # For TaylorN coefficients the operations on the polynomials can
+        # take much longer to compile if repeated at every call site.
+        if U <: TaylorN
+            $rule(c, a, b, k)
+        else
+            @inline $rule(c, a, b, k)
+        end
         if ($op === (+) || $op === (-)) && a isa Taylor1 && b isa Real &&
                 iszero(k) && complete(j, a)
             # A time shift only changes the constant term. A delayed

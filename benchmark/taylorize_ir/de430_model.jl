@@ -25,12 +25,9 @@ end
     return b, n
 end
 
-# Run the body of each threaded loop once on the only Julia thread.
-# Calling threading_run directly would bypass the coefficient rules.
-# Compile the large loop bodies separately to reduce compilation time.
-@inline function (j::Jet)(k, n::Int, ::typeof(Threads.threading_run), body::F, flag) where {F}
-    Threads.threadpoolsize() == 1 || error("Run the DE430 benchmark with one thread")
-    return @noinline j(k, n, body, 1)
-end
+# Compile the equations once, separately from the loop over the orders.
+# Inlining DE430! in the wrapper below nearly doubles compilation time.
+@inline TaylorizeIR.apply(j, k, n, ::typeof(PE.DE430!), args...) =
+    @noinline j(k, n, PE.DE430!, args...)
 
 TaylorizeIR.@taylorize planet!(dq, q, p, t) = PE.DE430!(dq, q, p, t)

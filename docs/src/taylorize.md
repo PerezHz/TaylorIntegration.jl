@@ -378,9 +378,17 @@ Some considerations when using this version of the macro follow.
   from one integration step to the next.
 - For systems of ODEs, assign all the entries of `dx` and leave `x` and the
   parameters unchanged. Temporary arrays, dotted operations such as
-  `sin.(x)`, and sums and products over arrays are supported. Use serial
-  loops, since different threads would write to the same temporary
-  expansions. Do not retain references to temporary arrays between evaluations.
+  `sin.(x)`, and sums and products over arrays are supported. Do not retain
+  references to temporary arrays between evaluations.
+- In the example of the independent pendula we can replace `for i in 1:n`
+  by `Threads.@threads for i in 1:n`. Each iteration updates a different
+  pair of derivatives. As with the exported macro, the user must check
+  that the loop is thread-safe. The default schedule, `:dynamic` and
+  `:static` are supported. In these cases each group of iterations reuses
+  its own temporary Taylor expansions at successive orders. With `:greedy`
+  the groups may change from one order to the next, so the integrator
+  uses the default method of `jetcoeffs!`. For short loops, starting and
+  waiting for the tasks at each order may take longer than the computation.
 - If a method of `jetcoeffs!` for a second system of ODEs is called within
   the equations, use separate arrays of Taylor expansions and separate
   auxiliary variables. All the coefficients of the initial conditions,
