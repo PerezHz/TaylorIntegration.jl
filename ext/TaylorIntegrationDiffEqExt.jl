@@ -80,53 +80,8 @@ function ODEqCore.alg_cache(
     ::ODEqCore.DEVerbosity
 )
     order = alg.order
-    tT = Taylor1(typeof(t), order)
-    tT[0] = t
+    tT = TaylorIntegration._jet_time(t, u, order)
     uT = Taylor1.(u, order)
-    tT = TaylorIntegration._jet_time(tT, uT)
-    duT = zero.(Taylor1.(u, order))
-    uauxT = similar(uT)
-    parse_eqs, rv = TaylorIntegration._determine_parsing!(alg.parse_eqs, f, tT, uT, duT, p)
-    return TaylorMethodCache(
-        u,
-        uprev,
-        similar(u),
-        zero(rate_prototype),
-        zero(rate_prototype),
-        tT,
-        uT,
-        duT,
-        uauxT,
-        TaylorIntegration._parse_eqs_val(parse_eqs),
-        rv,
-    )
-end
-
-# This method is used for DynamicalODEFunction's (`parse_eqs=false`): tmpT1 and arrT1
-# must have the proper type to build `TaylorMethodCache`
-function ODEqCore.alg_cache(
-    alg::TaylorMethodParams,
-    u::ArrayPartition,
-    rate_prototype,
-    uEltypeNoUnits,
-    uBottomEltypeNoUnits,
-    tTypeNoUnits,
-    uprev,
-    uprev2,
-    f,
-    t,
-    dt,
-    reltol,
-    p,
-    calck,
-    ::Val{true},
-    ::ODEqCore.DEVerbosity
-)
-    order = alg.order
-    tT = Taylor1(typeof(t), order)
-    tT[0] = t
-    uT = Taylor1.(u, order)
-    tT = TaylorIntegration._jet_time(tT, uT)
     duT = zero.(Taylor1.(u, order))
     uauxT = similar(uT)
     parse_eqs, rv = TaylorIntegration._determine_parsing!(alg.parse_eqs, f, tT, uT, duT, p)

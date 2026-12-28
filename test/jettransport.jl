@@ -67,6 +67,14 @@ import Logging: Warn
         @test first(TaylorIntegration.init_expansions(0.0, 1.0, degree)) isa Taylor1{Float64}
         @test first(TaylorIntegration.init_expansions(0.0, [1.0], degree)) isa Taylor1{Float64}
 
+        # The order in time can be zero, independently of the displacement.
+        for q0 in (x0, [x0])
+            t = first(TaylorIntegration.init_expansions(0.25f0, q0, 0))
+            @test order(t) == 0
+            @test order(t[0]) == order(x0)
+            @test t[0] == 0.25 * one(x0)
+        end
+
         @test_throws DimensionMismatch taylorinteg(
             modulated!, [x0, Taylor1(3)], 0.0, 1.0, degree, 1e-14, Taylor1(2))
         cache = TaylorIntegration.init_cache(Val(false), 0.0, x0, 100, degree, modulated)
@@ -92,6 +100,9 @@ import Logging: Warn
         TaylorIntegration.jetcoeffs!(modulated!, τ, x, zero.(x), similar(x), Taylor1(2))
         h = exp(1 - cos(τ))
         @test all(k -> x[1][k] ≈ h[k] * x0, 0:degree)
+        x[2][degree] = Taylor1(3)
+        @test_throws DimensionMismatch TaylorIntegration.jetcoeffs!(
+            modulated!, τ, x, zero.(x), similar(x), Taylor1(2))
 
         # The event function uses the same independent variable.
         event(dx, x, p, t) = (true, t - 0.45)

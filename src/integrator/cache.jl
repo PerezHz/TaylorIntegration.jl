@@ -185,51 +185,76 @@ end
 end
 
 """
+    _jet_time(t0, x0, order)
     _jet_time(t, x)
 
 Return the Taylor expansion of the independent variable. For jet transport
 with `Taylor1` initial conditions, each coefficient of `t` is a constant
 polynomial in the displacement of the initial conditions.
 """
+@inline function _jet_time(t0::T, x0, order) where {T}
+    t = Taylor1(T, order)
+    t[0] = t0
+    return t
+end
+
+@inline function _jet_time(t0, x0::Taylor1{U}, order) where {U}
+    t = Taylor1(zero(x0), order)
+    t[0][0] = convert(U, t0)
+    order > 0 && (t[1][0] = one(U))
+    return t
+end
+
+@inline function _jet_time(t0, q0::AbstractArray{<:Taylor1}, degree)
+    x0 = first(q0)
+    _check_jet_order(q0, order(x0))
+    return _jet_time(t0, x0, degree)
+end
+
+# A call to jetcoeffs! may supply higher order terms in t.
 @inline _jet_time(t, x) = t
 
-@inline function _jet_time(
-    t::Taylor1{T}, x::Union{Taylor1{U},AbstractArray{Taylor1{U}}},
-) where {T<:Union{Real,Taylor1},U<:Taylor1}
-    xs = x isa Taylor1 ? (x,) : x
-    x0 = first(xs)[0]
-    m = order(x0)
-    for a in xs
-        _check_jet_order(a.coeffs, m)
-    end
-    if T <: Taylor1
-        _check_jet_order(t.coeffs, m)
-        return t
-    end
-
-    # A call to jetcoeffs! may supply higher order terms in t.
-    time = Taylor1(zero(x0), order(t))
+@inline function _jet_time(t::Taylor1{<:Real}, x::Taylor1{Taylor1{U}}) where {U}
+    _check_jet_order(x.coeffs, order(x[0]))
+    time = Taylor1(zero(x[0]), order(t))
     for i in eachindex(t)
-        time[i][0] = convert(TS.numtype(x0), t[i])
+        time[i][0] = convert(U, t[i])
+    end
+    return time
+end
+
+@inline function _jet_time(t::Taylor1{<:Taylor1}, x::Taylor1{<:Taylor1})
+    m = order(x[0])
+    _check_jet_order(x.coeffs, m)
+    _check_jet_order(t.coeffs, m)
+    return t
+end
+
+@inline function _jet_time(t, x::AbstractArray{<:Taylor1{<:Taylor1}})
+    time = _jet_time(t, first(x))
+    m = order(time[0])
+    for a in Iterators.drop(x, 1)
+        _check_jet_order(a.coeffs, m)
     end
     return time
 end
 
 # init_expansions
 
-function init_expansions(t0::T, x0::U, order::Int) where {T,U}
-    t = t0 + Taylor1(T, order)
+# Inlining this method introduces extra allocations in the scalar taylorinteg.
+@noinline function init_expansions(t0::T, x0::U, order::Int) where {T,U}
+    t = _jet_time(t0, x0, order)
     x = Taylor1(x0, order)
-    return _jet_time(t, x), x
+    return t, x
 end
 
 function init_expansions(t0::T, q0::Vector{U}, order::Int) where {T,U}
     dof = length(q0)
-    t = t0 + Taylor1(T, order)
+    t = _jet_time(t0, q0, order)
     x = Array{Taylor1{U}}(undef, dof)
     dx = Array{Taylor1{U}}(undef, dof)
     init_expansions!(x, dx, q0, order)
-    return _jet_time(t, x), x, dx
+    return t, x, dx
 end
 
 function init_expansions!(x::Vector{Taylor1{U}}, dx::Vector{Taylor1{U}},
