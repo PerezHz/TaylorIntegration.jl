@@ -26,6 +26,32 @@ import Logging: Warn
 
     max_iters_reached() = "Maximum number of integration steps reached; exiting.\n"
 
+    @testset "Taylor1 jet transport with explicit time dependence" begin
+        @taylorize modulated(x, p, t) = sin(t) * x
+        @taylorize function modulated!(dx, x, p, t)
+            dx[1] = sin(t) * x[1]
+            return nothing
+        end
+
+        for x0 in (1.0, 1 + Taylor1(2), 1 + Taylor1(16))
+            for (rhs, q0) in ((modulated, x0), (modulated!, [x0]))
+                cache = TI.init_cache(Val(false), 0.0, q0, 100, 16, rhs)
+                @test cache.parse_eqs === Val(true)
+                sol = taylorinteg!(Val(false), rhs, q0, 0.0, 1.0, 1e-14, cache, nothing)
+                @test last(sol.x) ≈ exp(1 - cos(1.0)) * x0
+            end
+        end
+
+        # The time can also be supplied directly to the parsed methods.
+        τ = Taylor1(16)
+        x0 = 1 + Taylor1(2)
+        x = Taylor1(x0, 16)
+        rv = TI._allocate_jetcoeffs!(Val(modulated), τ, x, nothing)
+        TI.jetcoeffs!(Val(modulated), τ, x, nothing, rv)
+        h = exp(1 - cos(τ))
+        @test all(k -> x[k] ≈ h[k] * x0, 0:16)
+    end
+
     # Scalar integration
     @testset "Scalar case: xdot(x, p, t) = b-x^2" begin
         # Use a global constant
@@ -2679,7 +2705,7 @@ import Logging: Warn
                 dq::AbstractArray{Taylor1{_S},_N},
                 p,
                 __ralloc::TaylorIntegration.RetAlloc{Taylor1{_S}},
-            ) where {_T<:Real,_S<:Number,_N}
+            ) where {_T<:Union{Real,Taylor1},_S<:Number,_N}
         )
         @test newex3.args[1] == :( f!(dq::AbstractArray{Taylor1{_S}, _N},
             q::AbstractArray{Taylor1{_S}, _N}, p,
@@ -2691,10 +2717,11 @@ import Logging: Warn
         # Include not recognized functions as they appear
         @test newex1.args[2].args[2] == :(aa = __ralloc.v0[1])
         @test newex1.args[2].args[2] == newex3.args[2].args[2]
-        @test newex2.args[2].args[2] == :(aa = my_simple_function(q, p, t))
-        @test newex1.args[2].args[3].args[2].args[2] == :(aa = my_simple_function(q, p, t))
-        @test newex1.args[2].args[3].args[2].args[2] == newex3.args[2].args[3].args[2].args[1]
-        @test newex1.args[2].args[3].args[2].args[4].args[2] == :(TaylorIntegration.solcoeff!(
+        @test newex1.args[2].args[3] == :(t = TaylorIntegration._jet_time(t, q))
+        @test newex2.args[2].args[3] == :(aa = my_simple_function(q, p, t))
+        @test newex1.args[2].args[4].args[2].args[2] == :(aa = my_simple_function(q, p, t))
+        @test newex1.args[2].args[4].args[2].args[2] == newex3.args[2].args[4].args[2].args[1]
+        @test newex1.args[2].args[4].args[2].args[4].args[2] == :(TaylorIntegration.solcoeff!(
             q[__idx], dq[__idx], ordnext))
 
         # Return line
@@ -2731,7 +2758,7 @@ import Logging: Warn
             end
         )
 
-        @test newex1.args[2].args[3].args[2].args[3] == Base.remove_linenums!(ex)
+        @test newex1.args[2].args[4].args[2].args[3] == Base.remove_linenums!(ex)
 
         # Throws no error
         ex = :(function err_arr_indx!(Dz, z, p, t)

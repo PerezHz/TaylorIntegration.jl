@@ -30,7 +30,7 @@ Mutable struct that contains all the bookkeeping vectors/dictionaries used withi
     - `v_array3`   : Symbols which are explicitly declared as Array{Taylor1{T},3}
     - `v_array4`   : Symbols which are explicitly declared as Array{Taylor1{T},4}
     - `v_preamb`   : Symbols or Expr used in the preamble (declarations, etc)
-    - `retvar`     : *Guessed* returned variable, which defines the LHS of the ODEs
+    - `retvar`     : Returned variable, which defines the RHS of the ODEs
 
 """
 mutable struct BookKeeping
@@ -45,7 +45,6 @@ mutable struct BookKeeping
     v_array4::Vector{Symbol}
     v_preamb::Vector{Union{Symbol,Expr}}
     retvar::Symbol
-    numaux::Int
 
     function BookKeeping()
         return new(
@@ -60,7 +59,6 @@ mutable struct BookKeeping
             Symbol[],
             Union{Symbol,Expr}[],
             :nothing,
-            0,
         )
     end
 end
@@ -119,7 +117,7 @@ Checks if `v` is declared in `bkkeep`, considering the `d_indx`, `v_newvars` and
 
 
 # Constants to create the structure of the new jetcoeffs! and _allocate_jetcoeffs! methods.
-# The (irrelevant) `nothing` below is there to have a `:block` Expr; it is deleted later
+# The `nothing` below is replaced in `_newhead`.
 const _HEAD_PARSEDFN_SCALAR = sanitize(
     :(
         function TaylorIntegration.jetcoeffs!(
@@ -128,7 +126,7 @@ const _HEAD_PARSEDFN_SCALAR = sanitize(
             __x::Taylor1{_S},
             __params,
             __ralloc::TaylorIntegration.RetAlloc{Taylor1{_S}},
-        ) where {_T<:Real,_S<:Number}
+        ) where {_T<:Union{Real,Taylor1},_S<:Number}
             order = TS.order(__tT)
             nothing
         end
@@ -144,7 +142,7 @@ const _HEAD_PARSEDFN_VECTOR = sanitize(
             __dx::AbstractArray{Taylor1{_S},_N},
             __params,
             __ralloc::TaylorIntegration.RetAlloc{Taylor1{_S}},
-        ) where {_T<:Real,_S<:Number,_N}
+        ) where {_T<:Union{Real,Taylor1},_S<:Number,_N}
             order = TS.order(__tT)
             nothing
         end
@@ -158,7 +156,7 @@ const _HEAD_ALLOC_TAYLOR1_SCALAR = sanitize(
             __tT::Taylor1{_T},
             __x::Taylor1{_S},
             __params,
-        ) where {_T<:Real,_S<:Number}
+        ) where {_T<:Union{Real,Taylor1},_S<:Number}
             order = TS.order(__tT)
             nothing
         end
@@ -173,7 +171,7 @@ const _HEAD_ALLOC_TAYLOR1_VECTOR = sanitize(
             __x::AbstractArray{Taylor1{_S},_N},
             __dx::AbstractArray{Taylor1{_S},_N},
             __params,
-        ) where {_T<:Real,_S<:Number,_N}
+        ) where {_T<:Union{Real,Taylor1},_S<:Number,_N}
             order = TS.order(__tT)
             nothing
         end
@@ -471,10 +469,10 @@ function _newhead(fn, fnargs)
         )
     end
 
-    # Delete the irrelevant `nothing`
-    pop!(newfunction.args[2].args)
-    pop!(newdeclfunc.args[2].args)
-    pop!(newfnfunc.args[2].args)
+    # The time may be supplied directly, independently of the integration cache.
+    for ex in (newfunction, newdeclfunc, newfnfunc)
+        ex.args[2].args[end] = :(__tT = TaylorIntegration._jet_time(__tT, __x))
+    end
 
     return newfunction, newdeclfunc, newfnfunc
 end
@@ -530,11 +528,6 @@ function _preamble_body(fnbody, fnargs)
 
     # Bring back substitutions
     newfnbody = subs(newfnbody, bkkeep.d_indx)
-
-    # Define retvar; for scalar eqs is the last entry included in v_newvars
-    bkkeep.retvar =
-        length(fnargs) == 3 ? subs(bkkeep.v_newvars[end-bkkeep.numaux], bkkeep.d_indx) :
-        fnargs[1]
 
     return defspreamble, defsprealloc, newfnbody, bkkeep
 end
@@ -896,6 +889,10 @@ function _replace_expr!(
     aarhs,
     bkkeep::BookKeeping,
 )
+    # In the scalar case the last assignment gives the right-hand side
+    # of the ODE. Auxiliary variables, e.g., for sincos!, may follow it.
+    bkkeep.retvar = aalhs
+
     # Replace calls
     fnexpr, def_fnexpr, auxfnexpr, def_alloc, aux_alloc =
         _replacecalls!(bkkeep, aarhs, aalhs)
@@ -1120,7 +1117,6 @@ function _replacecalls!(bkkeep::BookKeeping, fnold::Expr, newvar::Symbol)
             if newvar ∈ bkkeep.v_arraydecl
                 push!(bkkeep.v_arraydecl, newaux)
             else
-                bkkeep.numaux += 1
                 push!(bkkeep.v_newvars, newaux)
             end
         end
@@ -1316,6 +1312,8 @@ function _recursionloop(fnargs, bkkeep::BookKeeping)
     ll = length(fnargs)
 
     if ll == 3
+        # As before, a scalar equation must define a return variable.
+        bkkeep.retvar == :nothing && throw(BoundsError(bkkeep.v_newvars, 0))
         rec_fnbody = sanitize(
             :(TaylorIntegration.solcoeff!($(fnargs[1]), $(bkkeep.retvar), ordnext)),
         )

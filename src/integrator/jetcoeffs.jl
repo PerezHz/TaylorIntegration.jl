@@ -13,7 +13,9 @@ derivatives obtained from the differential equations
 `t` is the independent variable, and `params` are the parameters appearing on the
 function defining the differential equation. See [`taylorinteg`](@ref) for examples
 and convention for `eqsdiff`. Note that `x` is of type `Taylor1{U}` where
-`U<:Number`; `t` is of type `Taylor1{T}` where `T<:Real`.
+`U<:Number`; `t` is a `Taylor1` polynomial. For `Taylor1` initial conditions, the
+coefficients of `t` are constant polynomials of the same order as the
+initial conditions.
 
 Initially, `x` contains only the 0-th order Taylor coefficient of
 the current system state (the initial conditions), and `jetcoeffs!`
@@ -25,7 +27,8 @@ function jetcoeffs!(
     t::Taylor1{T},
     x::Taylor1{U},
     params,
-) where {T<:Real,U<:Number}
+) where {T<:Union{Real,Taylor1},U<:Number}
+    time = _jet_time(t, x)
     xorder = order(x)
     for ord = 0:xorder-1
         ordnext = ord + 1
@@ -34,7 +37,7 @@ function jetcoeffs!(
         @inbounds xaux = Taylor1(@views x.coeffs[begin:ordnext])
 
         # Equations of motion
-        dx = eqsdiff(xaux, params, t)
+        dx = eqsdiff(xaux, params, time)
 
         # Recursion relation
         solcoeff!(x, dx, ordnext)
@@ -54,9 +57,10 @@ derivatives obtained from the differential equations
 `t` is the independent variable, and `params` are the parameters appearing on the
 function defining the differential equation. See [`taylorinteg`](@ref) for examples
 and convention for `eqsdiff`. Note that `x` is of type `Vector{Taylor1{U}}`
-where `U<:Number`; `t` is of type `Taylor1{T}` where `T<:Real`. In this case,
-two auxiliary containers `dx` and `xaux` (both of the same type as `x`) are
-needed to avoid allocations.
+where `U<:Number`. As in the scalar case, the coefficients of `t` are
+constant polynomials for `Taylor1` initial conditions. Two auxiliary
+containers `dx` and `xaux` (both of the same type as `x`) are needed to
+avoid allocations.
 
 Initially, `x` contains only the 0-th order Taylor coefficient of
 the current system state (the initial conditions), and `jetcoeffs!`
@@ -70,7 +74,8 @@ function jetcoeffs!(
     dx::AbstractArray{Taylor1{U},N},
     xaux::AbstractArray{Taylor1{U},N},
     params,
-) where {T<:Real,U<:Number,N}
+) where {T<:Union{Real,Taylor1},U<:Number,N}
+    time = _jet_time(t, x)
     xorder = order(x[1])
     for ord = 0:xorder-1
         ordnext = ord + 1
@@ -81,7 +86,7 @@ function jetcoeffs!(
         end
 
         # Equations of motion
-        eqsdiff!(dx, xaux, params, t)
+        eqsdiff!(dx, xaux, params, time)
 
         # Recursion relations
         for j in eachindex(x)

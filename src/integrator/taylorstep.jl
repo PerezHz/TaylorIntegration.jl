@@ -33,7 +33,7 @@ a specialized [`jetcoeffs!`](@ref) method is being used or not.
 function taylorstep!(
     ::Val{V},
     f::F,
-    t::Taylor1{T},
+    t::Taylor1{<:Union{T,Taylor1}},
     x::Taylor1{U},
     abstol::T,
     params,
@@ -59,7 +59,7 @@ end
 function taylorstep!(
     ::Val{V},
     f!::F,
-    t::Taylor1{T},
+    t::Taylor1{<:Union{T,Taylor1}},
     x::Vector{Taylor1{U}},
     dx::Vector{Taylor1{U}},
     xaux::Vector{Taylor1{U}},

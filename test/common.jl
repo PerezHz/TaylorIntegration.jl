@@ -63,6 +63,20 @@ import Logging: Warn
         @test abs(sol.u[end] - sin(sol.t[end])) < 1e-12
     end
 
+    @testset "Taylor1 jet transport with explicit time dependence" begin
+        modulated(x, p, t) = sin(t) * x
+        function modulated!(dx, x, p, t)
+            dx[1] = sin(t) * x[1]
+            return nothing
+        end
+        x0 = 1 + Taylor1(2)
+        for (rhs, u0) in ((modulated, x0), (modulated!, [x0]))
+            prob = ODEProblem(rhs, u0, (0.0, 1.0))
+            sol = solve(prob, TaylorMethod(16), abstol = 1e-14, parse_eqs = false)
+            @test last(sol.u) ≈ exp(1 - cos(1.0)) * u0
+        end
+    end
+
     @testset "Test integration of ODE with abstract arrays in common interface" begin
         u0 = rand(4, 2)
         tspan = (0.0, 1.0)

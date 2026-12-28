@@ -102,6 +102,42 @@ implementation for the simple pendulum, and [this one](@ref jettransport2)
 illustrating the construction of a Poincaré map with Jet transport techniques.
 
 
+## Explicit dependence on time
+
+Consider the equation ``\dot{x} = \sin(t) x`` with initial condition
+``x(0) = 1 + \xi``. If we use a `Taylor1` polynomial for the displacement
+`ξ`, the coefficients of the Taylor expansion of `x` in time are themselves
+`Taylor1` polynomials in `ξ`.
+
+To distinguish the time from the displacement, TaylorIntegration uses
+the same representation for `t` and `x`. Each coefficient of `t` is a
+constant polynomial in `ξ`. Thus, in the product `sin(t) * x`, both
+factors are expanded in time.
+
+```@example nested_time
+using TaylorIntegration
+
+f(x, p, t) = sin(t) * x
+ξ = Taylor1(2)
+x0 = 1 + ξ
+sol = taylorinteg(f, x0, 0.0, 1.0, 16, 1e-14)
+@assert last(sol.x) ≈ x0 * exp(1 - cos(1.0))
+last(sol.x)
+```
+
+Here `x` and `t` in the equations of motion have type
+`Taylor1{Taylor1{Float64}}`. A polynomial parameter `p` in a product
+such as `p * x` remains independent of time. For a system of ODEs the
+initial polynomials must have the same order. For example, use
+`[1 + ξ, zero(ξ)]` for a displacement in the first component only.
+
+This applies to both the default and the parsed methods of
+[`TaylorIntegration.jetcoeffs!`](@ref). If the equations of motion or the
+functions they call specify `t::Taylor1{<:Real}`, use `t::Taylor1` or omit the type
+declaration. In this example, `constant_term(t)` is a polynomial in
+`ξ` and `constant_term(constant_term(t))` gives the time at the beginning
+of the step. The times in `sol.t` remain real.
+
 ### [References](@id refsJT)
 
 [1] D. Pérez-Palau, Josep J. Masdemont, Gerard Gómez, 2015, Celest. Mech. Dyn. Astron.

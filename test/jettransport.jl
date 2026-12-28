@@ -16,10 +16,104 @@ import Logging: Warn
     f(x, p, t) = x^2
     g(x, p, t) = 0.3x
 
+    @testset "Taylor1 jet transport with explicit time dependence" begin
+        modulated(x, p, t) = sin(t) * x
+        function modulated!(dx, x, p, t)
+            dx[1] = x[1] * sin(t)
+            dx[2] = sin(p) * x[2]
+            return nothing
+        end
+        degree = 16
+        for m in (2, degree)
+            # At t0 = 0 the expansion of time with real coefficients
+            # would coincide with the parameter for m = degree.
+            ξ = Taylor1(m)
+            x0 = 1 + ξ
+            q0 = [x0, 2 - ξ]
+            cache = TaylorIntegration.init_cache(Val(false), 0.0, q0, 100, degree, modulated!, ξ)
+            @test cache.parse_eqs === Val(false)
+            time = cache.t
+            for (t0, tf) in ((0.0, 1.0), (0.25, -0.5))
+                # Compare all the time coefficients with the exact solution.
+                t, x = TaylorIntegration.init_expansions(t0, x0, degree)
+                TaylorIntegration.jetcoeffs!(modulated, t, x, nothing)
+                τ = t0 + Taylor1(degree)
+                h = exp(cos(t0) - cos(τ))
+                @test all(k -> x[k] ≈ h[k] * x0, 0:degree)
+                @test t isa Taylor1{Taylor1{Float64}}
+                @test all(k -> t[k] == τ[k] * one(ξ), 0:degree)
+
+                sol = taylorinteg(modulated, x0, t0, tf, degree, 1e-14; parse_eqs = false)
+                @test last(sol.t) == tf
+                @test last(sol.x) ≈ exp(cos(t0) - cos(tf)) * x0
+                tm = (t0 + tf) / 2
+                @test sol(tm) ≈ exp(cos(t0) - cos(tm)) * x0
+
+                sol = taylorinteg!(Val(false), modulated!, q0, t0, tf, 1e-14, cache, ξ)
+                @test cache.t === time
+                @test time[0] == tf * one(ξ)
+                @test last(sol.t) == tf
+                @test sol.x[end, 1] ≈ exp(cos(t0) - cos(tf)) * q0[1]
+                @test sol.x[end, 2] ≈ exp((tf - t0) * sin(ξ)) * q0[2]
+            end
+            times = 0.0:0.25:1.0
+            sol = taylorinteg(modulated!, q0, times, degree, 1e-14, ξ)
+            @test all(i -> sol.x[i, 1] ≈ exp(1 - cos(times[i])) * x0, eachindex(times))
+            @test all(i -> sol.x[i, 2] ≈ exp(times[i] * sin(ξ)) * q0[2], eachindex(times))
+        end
+
+        # Ordinary integration still uses a Taylor1 with real coefficients.
+        x0 = 1 + Taylor1(2)
+        @test first(TaylorIntegration.init_expansions(0.0, 1.0, degree)) isa Taylor1{Float64}
+        @test first(TaylorIntegration.init_expansions(0.0, [1.0], degree)) isa Taylor1{Float64}
+
+        @test_throws DimensionMismatch taylorinteg(
+            modulated!, [x0, Taylor1(3)], 0.0, 1.0, degree, 1e-14, Taylor1(2))
+        cache = TaylorIntegration.init_cache(Val(false), 0.0, x0, 100, degree, modulated)
+        @test_throws DimensionMismatch taylorinteg!(
+            Val(false), modulated, 1 + Taylor1(3), 0.0, 1.0, 1e-14, cache, nothing)
+
+        t, x = TaylorIntegration.init_expansions(0.0, x0, degree)
+        @test_throws DimensionMismatch TaylorIntegration.jetcoeffs!(
+            modulated, t, Taylor1(Taylor1(3), degree), nothing)
+        @test_throws DimensionMismatch TaylorIntegration.jetcoeffs!(
+            (x, p, t) -> p, t, x, Taylor1(Taylor1(3), degree))
+
+        # A time supplied to jetcoeffs! can have higher order terms.
+        t = Taylor1(Float32[0.25, 1, 2, 0], 4)
+        x = Taylor1(x0, 4)
+        TaylorIntegration.jetcoeffs!((x, p, t) -> t, t, x, nothing)
+        @test all(k -> x[k] == one(x0) * t[k-1] / k, 1:4)
+
+        # Supply the time directly for a system of equations.
+        q0 = [x0, x0]
+        τ = Taylor1(degree)
+        x = Taylor1.(q0, degree)
+        TaylorIntegration.jetcoeffs!(modulated!, τ, x, zero.(x), similar(x), Taylor1(2))
+        h = exp(1 - cos(τ))
+        @test all(k -> x[1][k] ≈ h[k] * x0, 0:degree)
+
+        # The event function uses the same independent variable.
+        event(dx, x, p, t) = (true, t - 0.45)
+        sol = taylorinteg(modulated!, event, q0, 0.0, 1.0, degree, 1e-14, Taylor1(2);
+                          maxstepsize = 0.1)
+        @test only(sol.tevents) ≈ 0.45 * one(x0)
+        @test sol.xevents[1, 1] ≈ exp(1 - cos(0.45)) * x0
+
+        # The derivative at order k requires the coefficient of order k+1.
+        forcing(x, p, t) = differentiate(sin(t))
+        t, x = TaylorIntegration.init_expansions(0.0, x0, degree)
+        TaylorIntegration.jetcoeffs!(forcing, t, x, nothing)
+        @test x[0] == x0
+        s = sin(Taylor1(degree))
+        @test all(k -> x[k] ≈ s[k] * one(x0), 1:degree)
+    end
+
     @testset "Test TaylorN jet transport (t0, tmax): 1-dim case" begin
         p = variables!("ξ", numvars = 1, order = 5, nowarn = true)
         x0 = 3.0 #"nominal" initial condition
         x0TN = x0 + p[1] #jet transport initial condition
+        @test first(TaylorIntegration.init_expansions(0.0, x0TN, _order)) isa Taylor1{Float64}
         t0 = 0.0
         tmax = 0.3
         solTN = (@test_logs (Warn, max_iters_reached()) taylorinteg(

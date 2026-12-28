@@ -54,7 +54,8 @@ struct TaylorMethodCache{uType,rateType,tTType,uTType,PE,RV} <: ODEqCore.Ordinar
     rv::RV
 end
 
-struct TaylorMethodConstantCache{uTType,PE} <: ODEqCore.OrdinaryDiffEqConstantCache
+struct TaylorMethodConstantCache{tTType,uTType,PE} <: ODEqCore.OrdinaryDiffEqConstantCache
+    tT::tTType
     uT::uTType
     parse_eqs::PE
     rv::RetAlloc{uTType}
@@ -82,6 +83,7 @@ function ODEqCore.alg_cache(
     tT = Taylor1(typeof(t), order)
     tT[0] = t
     uT = Taylor1.(u, order)
+    tT = TaylorIntegration._jet_time(tT, uT)
     duT = zero.(Taylor1.(u, order))
     uauxT = similar(uT)
     parse_eqs, rv = TaylorIntegration._determine_parsing!(alg.parse_eqs, f, tT, uT, duT, p)
@@ -124,6 +126,7 @@ function ODEqCore.alg_cache(
     tT = Taylor1(typeof(t), order)
     tT[0] = t
     uT = Taylor1.(u, order)
+    tT = TaylorIntegration._jet_time(tT, uT)
     duT = zero.(Taylor1.(u, order))
     uauxT = similar(uT)
     parse_eqs, rv = TaylorIntegration._determine_parsing!(alg.parse_eqs, f, tT, uT, duT, p)
@@ -161,12 +164,11 @@ function ODEqCore.alg_cache(
     ::ODEqCore.DEVerbosity
 )
     order = alg.order
-    tT = Taylor1(typeof(t), order)
-    tT[0] = t
-    uT = Taylor1(u, order)
+    tT, uT = TaylorIntegration.init_expansions(t, u, order)
     parse_eqs, rv = TaylorIntegration._determine_parsing!(alg.parse_eqs, f, tT, uT, p)
     return TaylorMethodConstantCache(
-        Taylor1(u, alg.order),
+        tT,
+        uT,
         TaylorIntegration._parse_eqs_val(parse_eqs),
         rv,
     )
@@ -174,8 +176,8 @@ end
 
 function ODEqCore.initialize!(integrator, c::TaylorMethodConstantCache)
     (; u, t, f, p) = integrator
-    tT = Taylor1(typeof(t), integrator.alg.order)
-    tT[0] = t
+    tT = c.tT
+    TaylorIntegration._update_time!(tT, t, u)
     TaylorSeries.zero!(c.uT)
     c.uT[0] = u
     TaylorIntegration.__jetcoeffs!(c.parse_eqs, f, tT, c.uT, p, c.rv)
@@ -192,9 +194,9 @@ end
 
 function ODEqCore.perform_step!(integrator, cache::TaylorMethodConstantCache)
     (; u, t, dt, f, p) = integrator
-    tT = Taylor1(typeof(t), integrator.alg.order)
-    tT[0] = t + dt
+    tT = cache.tT
     u = evaluate(cache.uT, dt)
+    TaylorIntegration._update_time!(tT, t + dt, u)
     cache.uT[0] = u
     TaylorIntegration.__jetcoeffs!(cache.parse_eqs, f, tT, cache.uT, p, cache.rv)
     k = f(u, p, t + dt) # For the interpolation, needs k at the updated point
@@ -224,7 +226,7 @@ function ODEqCore.perform_step!(integrator, cache::TaylorMethodCache)
     (; t, dt, u, f, p) = integrator
     (; k, tT, uT, duT, uauxT, parse_eqs, rv) = cache
     evaluate!(uT, dt, u)
-    tT[0] = t + dt
+    TaylorIntegration._update_time!(tT, t + dt, u)
     for i in eachindex(u)
         @inbounds uT[i][0] = u[i]
         @inbounds TaylorSeries.zero!(duT[i], 0)
@@ -359,7 +361,7 @@ function ODEqCore._ode_addsteps!(
             copyat_or_push!(k, 2, f(u, p, t + dt))
         end
     end
-    cache.tT[0] = t + dt          # time label of the end of the interval
+    TaylorIntegration._update_time!(cache.tT, t + dt, u)
     update_jetcoeffs_cache!(u, f, p, cache)
     nothing
 end

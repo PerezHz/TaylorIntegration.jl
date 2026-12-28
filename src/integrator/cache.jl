@@ -165,12 +165,62 @@ struct LyapunovSpectrumTRangeCache{
     parse_eqs::PARSE_EQS
 end
 
+"""
+    _check_jet_order(x, m)
+
+Check that the `Taylor1` polynomial or polynomials in `x` have order `m`.
+The recursion updates their coefficients in place.
+"""
+@inline function _check_jet_order(x::Taylor1, m)
+    order(x) == m ||
+        throw(DimensionMismatch("Inconsistent orders of the Taylor1 coefficients"))
+    return nothing
+end
+
+@inline function _check_jet_order(x::AbstractArray, m)
+    for c in x
+        _check_jet_order(c, m)
+    end
+    return nothing
+end
+
+"""
+    _jet_time(t, x)
+
+Return the Taylor expansion of the independent variable. For jet transport
+with `Taylor1` initial conditions, each coefficient of `t` is a constant
+polynomial in the displacement of the initial conditions.
+"""
+@inline _jet_time(t, x) = t
+
+@inline function _jet_time(
+    t::Taylor1{T}, x::Union{Taylor1{U},AbstractArray{Taylor1{U}}},
+) where {T<:Union{Real,Taylor1},U<:Taylor1}
+    xs = x isa Taylor1 ? (x,) : x
+    x0 = first(xs)[0]
+    m = order(x0)
+    for a in xs
+        _check_jet_order(a.coeffs, m)
+    end
+    if T <: Taylor1
+        _check_jet_order(t.coeffs, m)
+        return t
+    end
+
+    # A call to jetcoeffs! may supply higher order terms in t.
+    time = Taylor1(zero(x0), order(t))
+    for i in eachindex(t)
+        time[i][0] = convert(TS.numtype(x0), t[i])
+    end
+    return time
+end
+
 # init_expansions
 
 function init_expansions(t0::T, x0::U, order::Int) where {T,U}
     t = t0 + Taylor1(T, order)
     x = Taylor1(x0, order)
-    return t, x
+    return _jet_time(t, x), x
 end
 
 function init_expansions(t0::T, q0::Vector{U}, order::Int) where {T,U}
@@ -179,7 +229,7 @@ function init_expansions(t0::T, q0::Vector{U}, order::Int) where {T,U}
     x = Array{Taylor1{U}}(undef, dof)
     dx = Array{Taylor1{U}}(undef, dof)
     init_expansions!(x, dx, q0, order)
-    return t, x, dx
+    return _jet_time(t, x), x, dx
 end
 
 function init_expansions!(x::Vector{Taylor1{U}}, dx::Vector{Taylor1{U}},
@@ -425,20 +475,37 @@ function init_cache_lyap(
     return cache
 end
 
+"""
+    _update_time!(t, t0, x0)
+
+Update the constant term of the independent variable. For jet transport
+with `Taylor1` initial conditions, check the order before reusing the cache.
+"""
+@inline function _update_time!(t, t0, x0)
+    t[0] = t0
+    return nothing
+end
+
+@inline function _update_time!(t::Taylor1{Taylor1{T}}, t0, x0) where {T}
+    _check_jet_order(x0, order(t[0]))
+    t[0][0] = convert(T, t0)
+    return nothing
+end
+
 # update_cache!
 
 function update_cache!(cache::ScalarCache, t0::T, x0::U) where {T,U}
     (; t, x) = cache
+    _update_time!(t, t0, x0)
     @inbounds x[0] = x0
-    @inbounds t[0] = t0
     return nothing
 end
 
 function update_cache!(cache::AbstractVectorCache, t0::T, x0::Vector{U}) where {T,U}
     (; t, x) = cache
+    _update_time!(t, t0, x0)
     @inbounds for i in eachindex(x0)
         x[i][0] = x0[i]
     end
-    @inbounds t[0] = t0
     return nothing
 end
