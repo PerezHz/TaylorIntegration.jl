@@ -153,6 +153,72 @@ end
 
 TaylorizeIR.@taylorize total(x, p, t) = x + sum(p)
 
+TaylorizeIR.@taylorize products_sum(x, p, t) = (x * t + x^2) - (t - x)
+TaylorizeIR.@taylorize quotient(x, p, t) = t - x / (1 + x)
+
+TaylorizeIR.@taylorize function twice(x, p, t)
+    y = x * x
+    z = t - y
+    return z * y
+end
+
+TaylorizeIR.@taylorize function repeated(x, p, t)
+    y = t * x
+    s = x
+    for i in 1:p
+        s += y
+    end
+    return s
+end
+
+function write_sines!(a, q, write)
+    function fill_sines!()
+        write || return nothing
+        for i in eachindex(q)
+            a[i] = sin(q[i])
+        end
+        return nothing
+    end
+    return fill_sines!()
+end
+
+TaylorizeIR.@taylorize function captured!(dq, q, p, t)
+    a = p[1] ? similar(q) : q
+    write_sines!(a, q, p[2])
+    dq .= a
+    return nothing
+end
+
+@testset "Reuse of temporary Taylor expansions" begin
+    # The final subtraction can use the sum, which in turn uses the product.
+    j = check_coefficients(products_sum, 0.25, nothing, 16)
+    @test length(j.tmp) == 3
+    # A quotient needs its lower coefficients. The other two products
+    # are read twice or used in a loop, respectively.
+    check_coefficients(quotient, 0.25, nothing, 16)
+    check_coefficients(twice, 0.25, nothing, 16)
+    check_coefficients(repeated, 0.25, 4, 16)
+    for n in (2, 8, 32)
+        p = [Taylor1([0.125, 0.25], 16) for _ in 1:n]
+        j = check_coefficients(total, 0.25, p, 16)
+        @test length(j.tmp) == 2 # one for sum(p) and one for x + sum(p)
+        @test all(a -> a[0] == 0.125 && a[1] == 0.25, p)
+    end
+end
+
+@testset "Assignments to captured arrays" begin
+    q = [0.2, 0.3, 0.5, 0.7]
+    j = check_coefficients(captured!, q, (true, true), 16)
+    # A later step may read q through the same helper but may not modify it.
+    args = TI.init_expansions(0.0, q, 16)
+    TI.jetcoeffs!(Val(captured!), args..., (false, false), j)
+    ref = TI.init_expansions(0.0, q, 16)
+    TI.jetcoeffs!(captured!, ref..., similar(ref[2]), (false, false))
+    @test args[2] == ref[2]
+    @test_throws ArgumentError TI.jetcoeffs!(Val(captured!), args..., (false, true), j)
+    @test args[2] == ref[2]
+end
+
 tail_coefficient(x) = x[1]
 TaylorizeIR.@taylorize function offsets!(dq, q, f, t)
     a = f.(q)
@@ -321,6 +387,28 @@ end
     end
     @test_throws DimensionMismatch j(0, 0, Taylor1, Float64, 9)
     @test_throws DimensionMismatch j(0, 0, Taylor1, 0.5, 9)
+end
+
+@testset "Evaluation at a shifted time" begin
+    for T in (Float32, Float64)
+        a = Taylor1(T[0.25, -1, 0.1, -0.0, -0.5, 0.125], 5)
+        t = Taylor1(T, order(a))
+        j = TaylorizeIR.Jet(t, Taylor1{T}[])
+        push!(j.complete, a => false)
+        # Use the same storage for constant, linear and nonlinear arguments.
+        # The coefficient of highest order can affect even the constant term.
+        for shift in (t - T(0.25), T(0.5) - 2t, one(t), t + t^2, t)
+            j.time = shift
+            j.used = 0
+            y, _ = j(0, 0, evaluate, [a], shift)
+            @test isequal(only(y).coeffs, evaluate(a, shift).coeffs)
+        end
+        # Multiplying an infinite coefficient by zero gives NaN.
+        a[end] = T(Inf)
+        j.used = 0
+        y, _ = j(0, 0, evaluate, [a], t)
+        @test isequal(only(y).coeffs, evaluate(a, t).coeffs)
+    end
 end
 
 function invariants(q, μ)
@@ -579,6 +667,6 @@ TaylorizeIR.@taylorize power(x, p, t) = x^p
             TI.jetcoeffs!(power, t, ref, p)
             @test y.coeffs ≈ ref.coeffs
         end
-        @test length(j.tmp) == 2
+        @test length(j.tmp) == 1
     end
 end

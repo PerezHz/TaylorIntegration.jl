@@ -8,11 +8,12 @@ import TaylorIntegration as TI
 using TaylorIntegration: Taylor1, order
 const TS = TI.TaylorSeries
 
-# Each evaluation of a primitive has its own Taylor expansion. The order k
+# The cache holds the Taylor expansions used by the equations. The order k
 # and the offset n in tmp are local to a call, including calls inside loops.
 mutable struct Jet{T}
     const degree::Int
     const tmp::Vector{Taylor1{T}}
+    const aux::Taylor1{T}
     const rhs::Vector{Taylor1{T}}
     const arrays::Vector{Array}
     const lastwrite::Vector{Int}
@@ -26,7 +27,7 @@ mutable struct Jet{T}
 end
 
 Jet(t, rhs::Vector{Taylor1{T}}) where {T} =
-    Jet(order(t), Taylor1{T}[], rhs, Array[], Int[], 0, Base.IdSet{Array}(),
+    Jet(order(t), Taylor1{T}[], zero(t), rhs, Array[], Int[], 0, Base.IdSet{Array}(),
         Pair{Taylor1{T},Bool}[], t)
 
 # A new path through the equations may require more space at the next step.
@@ -59,7 +60,7 @@ for op in (:+, :-, :*, :/)
             throw(DomainError(b[0], "Division requires a nonzero constant term"))
         end
         c = isnothing(dest) ? temporary!(j, k, n+1) : dest
-        $rule(c, a, b, k)
+        @inline $rule(c, a, b, k)
         if ($op === (+) || $op === (-)) && a isa Taylor1 && b isa Real &&
                 iszero(k) && complete(j, a)
             # A time shift only changes the constant term. A delayed
@@ -67,8 +68,30 @@ for op in (:+, :-, :*, :/)
             copyto!(c.coeffs, 2, a.coeffs, 2, j.degree)
             push!(j.complete, c => false)
         end
+        # Products, sums and differences of two expansions do not read
+        # lower coefficients of their result. A later sum may reuse c.
+        # Keep time shifts and quotients separate.
+        if $op === (*) || ($op !== (/) && a isa Taylor1 && b isa Taylor1)
+            return (; temporary = c, n = n+1)
+        end
         return c, n+1
     end
+end
+
+const Temporary = NamedTuple{(:temporary, :n)}
+
+# Only a temporary used once in the same block may be overwritten. The
+# order of the operations is unchanged, including for c - (a * b).
+@inline function combine(j::Jet{T}, k, n, f::F, a, b, left, right) where {T,F}
+    if (f === (+) || f === (-)) && a isa Taylor1{T} && b isa Taylor1{T} &&
+            (left isa Temporary || right isa Temporary)
+        check_order(j, a)
+        check_order(j, b)
+        c = left isa Temporary ? a : b
+        f === (+) ? TS.add!(c, a, b, k) : TS.subst!(c, a, b, k)
+        return (; temporary = c, n)
+    end
+    return apply(j, k, n, f, a, b)
 end
 
 # Julia lowers a + b + c and a * b * c to a single call.
@@ -94,7 +117,7 @@ end
 @inline (j::Jet{T})(k, n::Int, ::typeof(inv), a::Taylor1{T}) where {T} =
     j(k, n, /, one(T), a)
 
-for op in (:+, :-, :exp, :expm1, :log, :log1p, :zero, :one, :abs, :abs2, :deg2rad, :rad2deg)
+for op in (:+, :-, :exp, :expm1, :log, :log1p, :zero, :one, :abs, :deg2rad, :rad2deg)
     rule = getfield(TS, TS._dict_unary_ops[op][1])
     @eval @inline function (j::Jet{T})(k, n::Int, ::typeof($op), a::Taylor1{T}) where {T}
         check_order(j, a)
@@ -143,22 +166,31 @@ end
     return c, m
 end
 
-@inline (j::Jet)(k, n::Int, ::typeof(Base.literal_pow), ::typeof(^), a::Taylor1, ::Val{N}) where {N} =
-    j(k, n, ^, a, N)
+# For real coefficients abs2(a) and a^2 use the same recursion.
+@inline (j::Jet)(k, n::Int, ::typeof(abs2), a::Taylor1) =
+    j(k, n, Base.literal_pow, ^, a, Val(2))
+
+@inline function (j::Jet)(k, n::Int, ::typeof(Base.literal_pow), ::typeof(^), a::Taylor1,
+        ::Val{N}) where {N}
+    c, m = j(k, n, ^, a, N)
+    return N === 2 ? (; temporary = c, n = m) : (c, m)
+end
 
 @inline function (j::Jet{T})(k, n::Int, ::typeof(^), a::Taylor1{T}, r::Real;
         dest=nothing) where {T}
     check_order(j, a)
     c = isnothing(dest) ? temporary!(j, k, n+1) : dest
     if r == 2
-        TS.sqr!(c, a, zero(T), k)
+        @inline TS.sqr!(c, a, zero(T), k)
         return c, n+1
     end
     if iszero(a[0]) && !(isinteger(r) && r >= 0)
         throw(DomainError(a[0], "Power requires a nonzero constant term"))
     end
-    TS.pow!(c, a, temporary!(j, k, n+2), r, k)
-    return c, n+2
+    # For scalar coefficients the recursion for a^r uses the previous
+    # coefficients of a and c only. The auxiliary expansion can be shared.
+    @inline TS.pow!(c, a, j.aux, r, k)
+    return c, n+1
 end
 
 @inline (j::Jet)(k, n::Int, ::typeof(sqrt), a::Taylor1) = j(k, n, ^, a, 0.5)
@@ -177,17 +209,20 @@ include("nested.jl")
 # Preserve indexing, iteration and scalar calculations. Recurse into user
 # methods with the original argument types, including typed helper functions.
 @dynamo function (j::Jet)(args...)
-    ir = IR(args[3:end]...)
-    if ir === nothing || ir.meta.method.module in (Base, Core)
+    meta = IRTools.meta(Tuple{args[3:end]...})
+    if meta === nothing || meta.method.module in (Base, Core)
+        call = Expr(:call, [:(args[$i]) for i in 3:length(args)]...)
         return quote
             $(Expr(:meta, :inline))
-            (args[3](args[4:end]...), args[2])
+            ($call, args[2])
         end
     end
-    if ir.meta.method.module === TS
-        msg = "No Taylor coefficient rule for $(ir.meta.method.name)"
+    if meta.method.module === TS
+        msg = "No Taylor coefficient rule for $(meta.method.name)"
         return :(throw(ArgumentError($msg)))
     end
+    ir = IR(meta)
+    f = first(IRTools.arguments(ir))
     # Turn f(args...) into (value, n) = apply(j, k, n, f, args...). A local
     # variable lets Julia propagate constant offsets and carry the offset
     # over loop iterations and branches without changing their control flow.
@@ -200,14 +235,20 @@ include("nested.jl")
     # of a other than reading its elements. Passing a to a helper or
     # assigning at a second site prevents the use of a[i] as a destination.
     uses = IRTools.Inner.usecounts(ir)
+    array_uses = copy(uses)
+    fields = Dict{IRTools.Variable,QuoteNode}()
     targets = Dict{IRTools.Variable,Tuple{IRTools.Variable,Any,IRTools.Variable}}()
     for block in IRTools.blocks(ir)
         rhs = nothing
         for (v, st) in block
             if IRTools.isexpr(st.expr, :call)
                 op = st.expr.args
-                if op[1] === GlobalRef(Base, :getindex) && length(op) == 3 && op[2] isa IRTools.Variable
-                    uses[op[2]] -= 1
+                if op[1] === GlobalRef(Core, :getfield) && length(op) == 3 &&
+                        op[2] === f && op[3] isa QuoteNode && isconcretetype(args[3]) &&
+                        !ismutabletype(args[3])
+                    fields[v] = op[3]
+                elseif op[1] === GlobalRef(Base, :getindex) && length(op) == 3 && op[2] isa IRTools.Variable
+                    array_uses[op[2]] -= 1
                 elseif op[1] === GlobalRef(Base, :setindex!) && length(op) == 4 &&
                         op[2] isa IRTools.Variable && rhs !== nothing && op[3] === rhs &&
                         op[4] isa Union{Int,IRTools.Variable} && op[4] !== rhs && !haskey(uses, v)
@@ -218,6 +259,7 @@ include("nested.jl")
         end
     end
     results = Dict{IRTools.Variable,IRTools.Variable}()
+    checked = Dict{QuoteNode,IRTools.Variable}()
     for (v, st) in ir
         IRTools.isexpr(st.expr, :call) || continue
         operands = st.expr.args
@@ -225,19 +267,43 @@ include("nested.jl")
         # arguments through apply can lose the type of a closure when
         # it captures many variables.
         operands[1] === GlobalRef(Core, :apply_type) && continue
-        call = Expr(:call, apply, IRTools.self, k, n, operands...)
-        if length(operands) == 3 && haskey(targets, v)
+        # Core operations such as getfield already have inline methods.
+        # Going through apply here can lose the type of the offset inside
+        # a function with captured variables.
+        core = operands[1] isa GlobalRef && operands[1].mod === Core
+        call = core ? Expr(:call, IRTools.self, k, n, operands...) :
+            Expr(:call, apply, IRTools.self, k, n, operands...)
+        if length(operands) == 3 && haskey(targets, v) &&
+                array_uses[targets[v][1]] == 1 && haskey(results, targets[v][1])
             a, i, assignment = targets[v]
-            if uses[a] == 1 && haskey(results, a)
-                call = Expr(:call, assign_binary!, IRTools.self, k, n, results[a], i, operands...)
-                ir[assignment] = nothing
+            call = Expr(:call, assign_binary!, IRTools.self, k, n, results[a], i, operands...)
+            ir[assignment] = nothing
+        elseif length(operands) == 3 && operands[1] isa GlobalRef &&
+                operands[1].name in (:+, :-)
+            left, right = map((operands[2], operands[3])) do x
+                if haskey(results, x) && uses[x] == 1 &&
+                        IRTools.block(ir, x) == IRTools.block(ir, v)
+                    return results[x]
+                end
+            end
+            if !isnothing(left) || !isnothing(right)
+                call = Expr(:call, combine, IRTools.self, k, n, operands..., left, right)
             end
         elseif operands[1] === GlobalRef(Base, :setindex!) && length(operands) >= 3 &&
                 haskey(results, operands[2])
             # Only assignments need to know where the array came from.
             # Helpers still receive the array itself.
-            call = Expr(:call, assign!, IRTools.self, k, n, results[operands[2]],
-                operands[3:end]...)
+            if haskey(fields, operands[2])
+                # A captured array is the same on each iteration of the loop.
+                field = fields[operands[2]]
+                ok = get!(checked, field) do
+                    pushfirst!(ir, Expr(:call, writable, IRTools.self, f, field))
+                end
+                call = Expr(:call, assign_captured!, IRTools.self, k, n, ok, operands[2:end]...)
+            else
+                call = Expr(:call, assign!, IRTools.self, k, n, results[operands[2]],
+                    operands[3:end]...)
+            end
         end
         pair = insert!(ir, v, call)
         results[v] = pair
@@ -318,7 +384,7 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
     # orders. Only the latter are repeated in the inner loop.
     iszero(j.degree) && return nothing
     j.used = 0
-    _, n = apply(j, 0, 0, f, rhs, x, params, t)
+    _, n = j(0, 0, f, rhs, x, params, t)
     count = (n, j.used)
     for i in indices
         check_order(j, rhs[i])
@@ -326,7 +392,7 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
     end
     for k in 1:j.degree-1
         j.used = 0
-        _, n = apply(j, k, 0, f, rhs, x, params, t)
+        _, n = @inline j(k, 0, f, rhs, x, params, t)
         check_count(k, (n, j.used), count)
         @inbounds for i in indices
             check_order(j, rhs[i])

@@ -32,8 +32,8 @@ end
 
 # Keep only one cache at a time. Compare all computed coefficients
 # before timing a short propagation from J2000.
-function measure_de430(label, f::F, q, p, degree, reference, solution) where {F}
-    cache = TI.init_cache(Val(false), 0.0, q, 10, degree, f, p)
+function measure_de430(label, f::F, q, p, degree, reference, solution, setup) where {F}
+    cache = setup.value
     parsed = cache.parse_eqs === Val(true)
     label === :previous || @assert parsed
     t, x, dx = TI.init_expansions(0.0, q, degree)
@@ -53,8 +53,10 @@ function measure_de430(label, f::F, q, p, degree, reference, solution) where {F}
         copy_solution=Val(false)) samples=5 evals=1 seconds=30
     @assert sol.t == solution.t && sol.x ≈ solution.x
     est = median(trial)
-    @printf("%-10s %5d %10.3f %12d %12d %10.2e\n", string(label, parsed ? "" : "*"),
-        length(sol.t)-1, est.time/1e6, est.memory, est.allocs, err)
+    tmp = hasproperty(cache.rv, :tmp) ? string(length(cache.rv.tmp)) : "-"
+    @printf("%-10s %5d %9s %9.2f %10.2f %10.3f %12d %12d %10.2e\n",
+        string(label, parsed ? "" : "*"), length(sol.t)-1, tmp, setup.time,
+        setup.compile_time, est.time/1e6, est.memory, est.allocs, err)
     flush(stdout)
     return nothing
 end
@@ -64,9 +66,11 @@ TI.jetcoeffs!(PE.DE430!, ref..., similar(ref[2]), params)
 sol = taylorinteg(PE.DE430!, q0, 0.0, 0.001, degree, 1e-10, params; parse_eqs=false, dense=false)
 @assert last(sol.t) == 0.001
 println("An asterisk marks fallback to generic integration.")
-println("method     steps   solve ms        bytes  allocations  max error")
+println("method     steps       tmp    init s  compile s   solve ms        bytes  allocations  max error")
 labels = keys(variants)
 for label in ("--reverse" in ARGS ? reverse(labels) : labels)
     GC.gc()
-    measure_de430(label, variants[label], q0, params, degree, ref, sol)
+    # Time the first call here, before Julia specializes measure_de430.
+    setup = @timed TI.init_cache(Val(false), 0.0, q0, 10, degree, variants[label], params)
+    measure_de430(label, variants[label], q0, params, degree, ref, sol, setup)
 end

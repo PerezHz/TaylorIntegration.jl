@@ -14,11 +14,12 @@ using TaylorIntegration
 definitions = @timed include("pendula.jl")
 q = [0.123*i for i in 1:6]
 p = (3, 1:3)
-first_solve = @timed begin
-    cache = TaylorIntegration.init_cache(Val(false), 0.0, q, 1000, 28, pendula!, p)
-    @assert cache.parse_eqs === Val(true)
-    sol = taylorinteg!(Val(false), pendula!, q, 0.0, 50.0, 1e-18, cache, p;
-        copy_solution = Val(false))
-    @assert last(sol.t) == 50.0
-end
-@show definitions.time first_solve.time first_solve.compile_time
+setup = @timed TaylorIntegration.init_cache(Val(false), 0.0, q, 1000, 28, pendula!, p)
+cache = setup.value
+@assert cache.parse_eqs === Val(true)
+first_solve = @timed taylorinteg!(Val(false), pendula!, q, 0.0, 50.0, 1e-18, cache, p;
+    copy_solution = Val(false))
+@assert last(first_solve.value.t) == 50.0
+@show definitions.time definitions.compile_time setup.time setup.compile_time
+@show first_solve.time first_solve.compile_time
+@show definitions.time + setup.time + first_solve.time

@@ -46,18 +46,22 @@ signature. The distinction between primitive and derived rules follows
 * The pass leaves `Core.apply_type` unchanged. Julia uses this call to
   construct types, including the type of a closure. It needs no temporary
   expansions and does not change `n`.
-* `_allocate_jetcoeffs!` evaluates the equations at order zero. Each execution
-  of a primitive gets its own temporary Taylor expansion, including distinct
-  evaluations of the same line in a loop. All storage belongs to the cache.
+* `_allocate_jetcoeffs!` evaluates the equations at order zero. Different
+  iterations of a loop have their own temporary Taylor expansions. A sum
+  or difference can reuse one of these expansions as described below.
+  All storage belongs to the cache.
 * The cache also holds the temporary arrays in the order in which the
   equations construct them. Each call to an array constructor inside a loop
   gets a separate array. A different size or element type at the beginning
   of a new step replaces the corresponding array.
 * `jetcoeffs!` starts each order with `n = 0` and resets the number of
   temporary arrays in use. For vector equations the first evaluation can
-  grow the workspace. The remaining orders reuse the storage
-  and update the state directly with `solcoeff!`. At the end of the step,
-  `copyto!` copies orders 0 through `degree-1` of each derivative to `dx`.
+  grow the workspace. This call uses the same method as the initial
+  allocation. For the remaining orders we ask Julia to insert the body
+  of the equations directly into the loop (inlining). These orders reuse
+  the storage and update the state directly with `solcoeff!`. At the end
+  of the step, `copyto!` copies orders 0 through `degree-1` of each
+  derivative to `dx`.
   This keeps `dx` and `x` separate even for assignments such as `dx[1] = x[2]`.
 
 For example, `force(q) = -sin(q)` uses `tmp[n+1]` and `tmp[n+2]` for the sine
@@ -66,6 +70,27 @@ in the transformed function. Inlining the helper lets Julia combine these
 updates into a single increment of three per pendulum. The loop length is
 still a runtime value. Different numbers of pendula use the same compiled
 method when the argument types are the same.
+
+### Reusing temporary Taylor expansions
+
+Consider `x * y + z`. At order `k`, the product uses the coefficients of
+`x` and `y` up to order `k`. The addition only needs the coefficients of
+order `k` of the product and `z`. We can therefore store the sum in the
+same expansion as the product. At the next order the multiplication
+will leave the coefficients of the sum through order `k` unchanged.
+
+This also works for sums and differences of two expansions, squares
+with a literal exponent and `abs2`. The result must be used only once
+in the same block of operations, i.e., without a branch or a loop
+between its computation and its use. For instance, `y = x * x` followed
+by `(t - y) * y` needs the product twice. A quotient also needs its own
+expansion since the recursion uses lower coefficients of the quotient.
+For expansions with scalar coefficients, a single auxiliary expansion
+suffices for all calls to `pow!` and for evaluation at a shifted time.
+
+For `sum(a)` the first addition creates a new expansion. The remaining
+additions in the same group of terms update this expansion. The entries
+of `a` are left unchanged, as is the order of the additions.
 
 To inspect the generated code, run the following in a fresh session.
 
@@ -113,6 +138,14 @@ without searching the cache for `a`. Other calls receive the array
 itself. For instance, a method specialized on `Vector{Taylor1{T}}` still
 applies. If a helper returns an array, the assignment checks the
 destination since the helper might return the state or a parameter.
+
+A function defined inside the equations can use an array from the
+enclosing function. Julia calls this a *captured* variable. When the
+reference to the array cannot change during the call, the prototype
+checks once on entry whether it belongs to the cache. In that case
+the loop can write to the array without repeating the search. Otherwise
+the usual check takes place at the assignment, so the same function
+can also read the state without modifying it.
 
 For `a[i] = x - y`, the subtraction can write directly to `a[i]`.
 The same applies to addition, multiplication, division and real powers.
@@ -178,6 +211,15 @@ of `x`. The prototype applies the Horner recurrence of TaylorSeries once
 per step. It requires complete expansions for both `x` and the time shift.
 An independent variable shifted by a real constant satisfies this condition.
 
+If the argument has the form `b + m*u`, each multiplication in the
+recurrence uses only two coefficients. The coefficient of order `r > 0`
+of the product is `c[r-1]*m + c[r]*b`. Updating the coefficients in
+decreasing order allows us to reuse `c`. After multiplying `l` times,
+only coefficients through order `l` can be nonzero. This reduces the
+number of operations for a polynomial of order `n` from order `n^3`
+to order `n^2`. For other arguments or a nonfinite result the prototype
+uses the general recurrence in TaylorSeries.
+
 ## Equations of motion
 
 [dynamics.jl](dynamics.jl) includes a driven pendulum, the planar circular
@@ -215,11 +257,13 @@ equations. An asterisk in the output indicates that the method fell back
 to generic integration. To include a previous revision of the prototype,
 set `TAYLORIZE_IR_BASELINE` to the path of its `TaylorizeIR.jl`. Keep
 any files it includes, such as `arrays.jl` and `nested.jl`, in the same directory.
-For example, the first prototype is available at `2a81a258`.
+The following commands use the revision preceding the changes to the
+temporary expansions.
 
 ```sh
-export TAYLORIZE_IR_BASELINE="$(mktemp)"
-git show 2a81a258:benchmark/taylorize_ir/TaylorizeIR.jl > "$TAYLORIZE_IR_BASELINE"
+baseline="$(mktemp -d)"
+git archive 1ae35c13 benchmark/taylorize_ir | tar -x -C "$baseline"
+export TAYLORIZE_IR_BASELINE="$baseline/benchmark/taylorize_ir/TaylorizeIR.jl"
 julia --project=benchmark/taylorize_ir -t 1 benchmark/taylorize_ir/benchmarks.jl
 julia --project=benchmark/taylorize_ir -t 1 benchmark/taylorize_ir/benchmarks.jl --reverse
 ```
@@ -230,6 +274,10 @@ order 28, absolute tolerance 1e-18, a reusable cache, no dense output and
 `copy_solution = Val(false)`. The driver checks the selected method and
 compares time and state arrays before reporting the results. Ratios use
 the time for the exported macro as the denominator.
+
+The `tmp` column gives the number of Taylor expansions in `j.tmp`.
+It excludes the state, the derivatives and the shared auxiliary expansion.
+A dash indicates a method that does not use `j.tmp`.
 
 For the cost of defining the equations and compiling the first solve,
 run each of the following in a fresh process.
@@ -296,7 +344,142 @@ The inner expansion for the delayed tidal interactions uses the 11-body
 method of `jetcoeffs!` supplied by PlanetaryEphemeris. The outer expansion
 uses the prototype. No package source files need to be changed.
 
+The `init s` column gives the time in seconds for the first call to
+`init_cache` after computing the reference solution. The `compile s`
+column gives the portion spent compiling during that call. The timings
+exclude the construction of the parameters and compilation of the
+inner system. Use a fresh Julia process for each comparison of first
+calls since earlier calls may have compiled some of the methods.
+
 ## Local results
+
+### Restricted three-body problem and time delays
+
+The following measurements compare the current macro, the prototype
+with reuse of temporary expansions described below and the same prototype
+after inlining the arithmetic and changing the evaluation at a shifted
+time. We ran `benchmarks.jl` twice on Julia 1.13.2 with one thread,
+reversing the order of the methods in the second run. The entries give
+the two median times per solve in μs at order 28 after compilation.
+
+| Problem | Current `@taylorize` | With reuse | With these changes |
+|:--|--:|--:|--:|
+| Restricted three-body problem | 287.96, 293.33 | 316.54, 325.08 | 211.08, 220.42 |
+| Time delays | 67.50, 66.12 | 74.42, 74.21 | 17.33, 17.54 |
+
+In the restricted three-body problem, the loop over the orders called
+`sqr!` three times, `pow!` twice and `div!` four times at each order.
+Inlining `pow!` alone brought the solve time close to that of the current
+macro. Inlining the squares and divisions as well gave the times above.
+The recursions and the order of the arithmetic operations are unchanged.
+
+In the example with time delays both arguments of `evaluate` are of the
+form `u - τ`. Each evaluation now uses the two terms of the product
+described above. Sharing the auxiliary expansion with `pow!` reduced
+the number of temporary expansions from 19 to 17.
+
+All 18 examples gave identical times and states for the three methods.
+Both prototypes used zero allocations per solve. For the 12 examples
+where the current macro produced a specialized method, the median
+increase in solve time over that method was 0.9% and 0.1%. The loop
+over three pendula still took 9–12% longer.
+
+We also measured the time to define the equations, initialize the cache
+and complete the first solve in two fresh Julia processes per method.
+For the restricted three-body problem this took 3.25–3.28 s for the
+current macro, 3.26–3.38 s for the prototype with reuse and 3.48–3.49 s
+after inlining. For the time delays the corresponding times were
+0.42–0.45 s, 3.54–3.56 s and 3.39–3.85 s. These measurements exclude
+package loading. For the time delays we had already used the current
+macro to define and compile the inner oscillator in all three cases.
+
+For asteroid 2023 DW the solve time decreased from 470 to 411 μs
+forwards and from 551 to 480 μs backwards. The method supplied by
+NEOs 0.46.3 took 458 and 533 μs, respectively. For DE430 with 354
+bodies, four medians of seven samples each gave 296–310 ms per step
+before these changes and 279–285 ms afterwards. In both versions
+the state and derivative coefficients agreed exactly with generic
+integration. Both used 7,190 allocations per step.
+
+### Reuse of temporary expansions and compilation time
+
+The previous prototype in this comparison is `1ae35c13`. The measurements
+used one thread, Julia 1.13.2, TaylorIntegration 0.18.21, TaylorSeries
+0.23.6 and IRTools 0.4.27. Each entry in the last two columns gives
+the number of temporary expansions in `j.tmp`.
+
+| Problem | Previous prototype | With reuse |
+|:--|--:|--:|
+| Restricted three-body problem | 27 | 21 |
+| Coupled harmonic oscillators | 176 | 120 |
+| Kuramoto model | 174 | 146 |
+| Newtonian problem with eight bodies | 780 | 584 |
+| Asteroid 2023 DW | 171 | 151 |
+| DE430 with 354 bodies | 11,513,562 | 8,259,920 |
+
+For DE430 the table below gives the range of median times per step.
+Each median used seven samples after compilation. We collected four
+medians for the method supplied by PlanetaryEphemeris 0.15.1, two for
+the previous prototype and six for the prototype with reuse.
+
+| Method | Time per step (ms) | Bytes per step | Allocations per step |
+|:--|--:|--:|--:|
+| Current `@taylorize` | 441–460 | 258,272 | 3,442 |
+| Previous prototype | 494–496 | 500,416 | 7,190 |
+| With reuse | 278–318 | 500,416 | 7,190 |
+
+The largest change in time came from the check on captured arrays.
+During development we compared two versions with reuse in the same
+Julia process. Checking at every assignment took 451 ms per step.
+Checking once per call took 305–306 ms per step. The final prototype
+gave the same state and derivative coefficients as generic integration.
+The times and states also agreed exactly for three consecutive steps
+with the same cache.
+
+After compiling the inner system, we first called the outer method on
+the 11-body problem with the same argument types as for 354 bodies.
+The first call, including the coefficient checks and timing code, took
+148 s for the previous prototype and 57 s with reuse in fresh Julia
+processes. More than 99% of each time was spent compiling. This
+comparison excludes the initialization of the parameters, including
+the inner system, which took another 108 s in the last run.
+
+For the three pendula in `latency.jl`, the current macro spent most of
+the time defining the equations. Both prototypes did most of the work
+on the first call to `init_cache`. Each column gives a median in seconds
+over four fresh processes, excluding package loading. The last column
+includes compilation during all three calls.
+
+| Method | Definition | Cache | First solve | Total | Time compiling |
+|:--|--:|--:|--:|--:|--:|
+| Current `@taylorize` | 2.73 | 0.24 | 0.10 | 3.07 | 2.97 |
+| Previous prototype | 0.12 | 3.08 | 0.11 | 3.31 | 3.30 |
+| With reuse | 0.12 | 3.02 | 0.10 | 3.25 | 3.24 |
+
+All 18 examples in `benchmarks.jl` gave identical times and states,
+with no allocations per solve for either prototype. In two runs in
+opposite orders the median increase in solve time over the previous
+prototype was 1.5% and 0.7%. For the 12 examples where the exported
+macro produced a specialized method, the median increase over that
+method was 5.5% and 2.7%. The restricted three-body problem and the
+example with time delays each took 13–17% longer. In the six cases
+where the exported macro used generic integration, the prototype
+took 6–10% of the time of generic integration.
+
+To check the two largest differences we timed the restricted three-body
+problem and the time delays separately. In three runs the prototype
+took 307–308 μs and 70–71 μs, respectively. Without reuse in sums and
+differences the times were 315–317 μs and 70–73 μs. Omitting the Taylor
+order checks alone also failed to close the gap. The prototype retains
+these checks.
+
+For asteroid 2023 DW, the prototype took 474 μs forwards and 550 μs
+backwards, 1.7% and 1.3% longer than the method supplied by NEOs 0.46.3.
+The number of allocations per solve decreased from 36 to zero forwards
+and from 43 to one backwards. The times and states agreed exactly with
+generic integration in both directions.
+
+## Earlier measurements
 
 ### Type inference in DE430
 
@@ -346,8 +529,6 @@ The three methods gave identical times and states on the 18 examples in
 `benchmarks.jl` and on both one-year integrations of asteroid 2023 DW.
 The two prototypes made no allocations per solve on the 18 examples.
 For 2023 DW they made zero allocations forwards and one backwards.
-
-## Earlier measurements
 
 ### Time delays and DE430
 

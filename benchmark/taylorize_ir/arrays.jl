@@ -103,11 +103,25 @@ end
     return j(k, n, f, a, b; dest=c)
 end
 
+@inline writable(j, a) = a === j.rhs || a in j.owned
+
 @inline function check_destination(j, a)
-    b = parent(a)
-    b === j.rhs && return
-    b in j.owned && return
+    writable(j, parent(a)) && return
     throw(ArgumentError("Only the derivatives and temporary arrays may be updated"))
+end
+
+# An immutable function can capture an array used throughout a loop.
+# Check its destination once per call, without reading an undefined field
+# or rejecting a branch that never writes to the array.
+@inline function writable(j::Jet{T}, f::F, name) where {T,F}
+    isdefined(f, name) || return false
+    a = getfield(f, name)
+    return a isa Array{Taylor1{T}} && writable(j, a)
+end
+
+@inline function assign_captured!(j, k, n, checked, a, args...)
+    checked && return assign!(j, k, n, (; workspace = a, n), args...)
+    return apply(j, k, n, setindex!, a, args...)
 end
 
 @inline function (j::Jet{T})(k, n::Int, ::typeof(setindex!), a::AbstractArray{Taylor1{T}},
@@ -213,12 +227,23 @@ function reduce_terms(j, k, n, f::F, op::G, a, lo, hi, block) where {F,G}
         mid = lo + ((hi - lo) >> 1)
         x, n = reduce_terms(j, k, n, f, op, a, lo, mid, block)
         y, n = reduce_terms(j, k, n, f, op, a, mid+1, hi, block)
-        return j(k, n, op, x, y)
+        s, n = j(k, n, op, x, y)
+        return s, n
     end
     s, n = apply(j, k, n, f, a[lo])
+    # The first term may be an entry of a. Start reusing storage only
+    # after an addition has produced a new temporary expansion.
+    reuse = false
     for i in lo+1:hi
         v, n = apply(j, k, n, f, a[i])
-        s, n = j(k, n, op, s, v)
+        if op === (+) && reuse && v isa typeof(s)
+            check_order(j, v)
+            TS.add!(s, s, v, k)
+        else
+            result = j(k, n, op, s, v)
+            s, n = result
+            reuse = result isa Temporary
+        end
     end
     return s, n
 end

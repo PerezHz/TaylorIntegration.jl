@@ -86,16 +86,34 @@ function (j::Jet{T})(k, n::Int, ::typeof(TS.evaluate), x::Vector{Taylor1{T}},
         complete(j, shift) && complete(j, x) ||
             throw(ArgumentError("A delayed evaluation needs complete Taylor expansions"))
     end
-    aux = temporary!(j, k, n+1)
+    linear = iszero(k) && j.degree > 0 && findlast(shift) <= 1
     for i in eachindex(x)
-        c = temporary!(j, k, n+1+i)
+        c = temporary!(j, k, n+i)
         if iszero(k)
-            TS.zero!(c)
-            TS._horner!(c, x[i], shift, aux)
+            a = x[i]
+            if linear
+                # For a shift of the form u - τ only two terms of each
+                # product contribute. Start at the highest order so that
+                # c[r-1] is still available when computing c[r]. As in
+                # mul!, start each sum at zero to preserve signed zeros.
+                TS.zero!(c)
+                @inbounds for l in reverse(eachindex(a))
+                    for r in (j.degree-l):-1:1
+                        c[r] = (zero(T) + c[r-1] * shift[1]) + c[r] * shift[0]
+                    end
+                    c[0] = (zero(T) + c[0] * shift[0]) + a[l]
+                end
+            end
+            # A product with a zero coefficient cannot be omitted if
+            # the other factor is infinite or NaN.
+            if !linear || !all(isfinite, c.coeffs)
+                TS.zero!(c)
+                TS._horner!(c, a, shift, j.aux)
+            end
             push!(j.complete, c => false)
         end
         # The equations may have assigned another expansion to y[i].
         y[i] = c
     end
-    return (; workspace = y, n = n+1+length(x))
+    return (; workspace = y, n = n+length(x))
 end

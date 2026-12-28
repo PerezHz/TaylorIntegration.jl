@@ -13,13 +13,14 @@ function measure(f::F, x, p, tf, order, abstol) where {F}
     setup = @benchmark TI.init_cache(Val(false), 0.0, $x, 1000, $order, $f, $p) samples=101 evals=1 seconds=0.5
     solve = @benchmark taylorinteg!(Val(false), $f, $x, 0.0, $tf, $abstol, $cache, $p;
         copy_solution = Val(false)) samples=2001 evals=1 seconds=1
-    return (; sol, specialized, setup = median(setup), solve = median(solve))
+    tmp = hasproperty(cache.rv, :tmp) ? string(length(cache.rv.tmp)) : "-"
+    return (; sol, specialized, tmp, setup = median(setup), solve = median(solve))
 end
 
 @show VERSION Threads.nthreads() pkgversion(TI) pkgversion(TI.TaylorSeries) pkgversion(IRTools)
 println("Times in μs. Ratios are relative to the current @taylorize.")
 println("An asterisk marks fallback to generic integration.")
-println("problem          method     steps    init μs  init bytes    solve μs  allocations   ratio")
+println("problem          method     steps    tmp    init μs  init bytes    solve μs  allocations   ratio")
 function compare(label, variants, x, p, tf; order=28, abstol=1e-18, parsed=true)
     reverse_order = "--reverse" in ARGS
     functions = values(variants)
@@ -33,11 +34,11 @@ function compare(label, variants, x, p, tf; order=28, abstol=1e-18, parsed=true)
     @assert ref.specialized == parsed
     @assert last(results).specialized
     for (name, result) in zip(keys(variants), results)
-        (; sol, specialized, setup, solve) = result
+        (; sol, specialized, tmp, setup, solve) = result
         @assert sol.t == ref.sol.t && sol.x == ref.sol.x
         method = specialized ? string(name) : string(name, '*')
-        @printf("%-16s %-9s %5d %10.2f %11d %11.2f %12d %7.3f\n",
-            label, method, length(sol.t)-1, setup.time/1000, setup.memory,
+        @printf("%-16s %-9s %5d %6s %10.2f %11d %11.2f %12d %7.3f\n",
+            label, method, length(sol.t)-1, tmp, setup.time/1000, setup.memory,
             solve.time/1000, solve.allocs, solve.time / ref.solve.time)
     end
     flush(stdout)
