@@ -8,6 +8,11 @@ import NEOs
 @inline (j::TaylorizeIR.Jet)(k, n::Int, ::typeof(NEOs.ephemeristime), y, t) =
     (NEOs.ephemeristime(y, t), n)
 
+# neos.jl can also load the earlier prototype for comparison.
+if isdefined(TaylorizeIR, :order_zero_only)
+    TaylorizeIR.order_zero_only(::typeof(NEOs._evaluate_ephemeris_component!)) = true
+end
+
 @inline function (j::TaylorizeIR.Jet)(k, n::Int, ::typeof(NEOs._evaluate_ephemeris_component!),
         y, ind, δt, i)
     iszero(k) && NEOs._evaluate_ephemeris_component!(y, ind, δt, i)

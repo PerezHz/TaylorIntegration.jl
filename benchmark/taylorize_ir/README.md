@@ -539,6 +539,27 @@ For short loops the tasks check the flag directly before yielding to
 Julia's scheduler. On return from `jetcoeffs!`, including in case of an
 error, all tasks started by the method have finished.
 
+A loop may use a field of the parameters whose type is
+`Union{Nothing,T}`, where `T` is concrete. When Julia constructs the
+function for the loop, the IR method uses the declared type of this
+field. This gives the function the same concrete type for either value
+of the field. The value itself can change from one step to the next.
+
+In [neos_model.jl](neos_model.jl) the method of `Jet` for
+`_evaluate_ephemeris_component!` computes all coefficients at order zero.
+The method of `TaylorizeIR.order_zero_only` indicates that all calls to
+this function can be omitted at higher orders. This requires that the
+function use no temporary Taylor expansions or arrays from `Jet` and
+that its method do nothing at the remaining orders.
+
+The IR method checks for a single such call in a threaded loop over an
+integer range. Its arguments may include an entry of a vector of indices,
+as in `active[i]`. Calls with other operations or changes in the control
+flow are evaluated at each order. In the threaded `nongravs!` example
+this leaves three loops over the ephemerides at order zero and three
+loops for the accelerations at each order. At order 15 there are 48
+calls to the threaded loops instead of 90.
+
 [threaded.jl](threaded.jl) checks the coefficients of 16 and 2,048
 independent equations against the default method. It compares the two
 macros on the same threaded loop and also measures the serial IR method
@@ -556,7 +577,49 @@ at `9cd61fda` in another checkout. Run the same script with
 of TaylorIntegration.jl, the size of the default thread pool and the
 pool of the calling task.
 
-### Reuse of tasks at successive orders
+### Optional parameters and threaded loops at order zero
+
+We used Julia 1.13.2 with two threads in the default pool and the
+calling task in the interactive pool. We loaded the previous IR method
+from `fd2b3329` in a separate module. After compilation we alternated
+the three methods, changing their order at each repetition. Each entry
+gives the range of the two median times. Other processes were using
+the same machine.
+
+For the independent equations in [threaded.jl](threaded.jl) we measured
+calls to `jetcoeffs!` at order 16. Both IR methods made 10 allocations
+per call. The exported macro made 208.
+
+| Equations | Exported `@taylorize` (μs) | IR at `fd2b3329` (μs) | IR (μs) |
+|:--|--:|--:|--:|
+| 16 | 134.5–136.3 | 34.2–34.3 | 30.6–31.3 |
+| 2,048 | 1,200–1,234 | 915–948 | 918–949 |
+
+For `nongravs!` we used the five steps in [neos_latency.jl](neos_latency.jl)
+with NEOs 0.46.3 and Taylor order 15. The first column of times uses
+the specialized method distributed with NEOs. We checked the coefficients,
+step times and states against the serial equations with `parse_eqs = false`.
+All agreed exactly.
+
+| Initial conditions | NEOs (ms) | IR at `fd2b3329` (ms) | IR (ms) |
+|:--|--:|--:|--:|
+| `Float64` | 0.673–0.703 | 0.827–1.006 | 0.640–0.831 |
+| `TaylorN` | 20.42–21.06 | 20.63–21.04 | 20.45–20.78 |
+
+For each repetition we also took the ratio of the integration time
+to that at `fd2b3329`. In both runs the median ratio was 0.77 for
+`Float64` and 0.99 for `TaylorN`. A separate check counted 151 calls
+to the method of `Jet` for the active ephemeris components at order zero
+and none at subsequent orders.
+
+For both types of initial conditions the number of allocations per
+call to `jetcoeffs!` decreased from 175 (19,904 bytes) to 10 (704 bytes).
+Of the 165 allocations, 60 corresponded to the field `acceph`, 60 to
+`poteph` and 45 to `UJ_interaction`. The method in NEOs made 190
+allocations. These measurements exclude cache initialization and the
+first integration.
+
+### Reuse of tasks in `fd2b3329`
 
 With Julia 1.13.2 and two threads in the default pool, the calling task
 belonged to the interactive pool. At orders 4, 16 and 32 the exported

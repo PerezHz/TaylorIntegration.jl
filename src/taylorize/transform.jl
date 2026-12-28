@@ -57,7 +57,9 @@ end
         for (v, st) in block
             if IRTools.isexpr(st.expr, :call)
                 op = st.expr.args
-                if op[1] === GlobalRef(Core, :getfield) && length(op) == 3 &&
+                if op[1] === GlobalRef(Threads, :threading_run) && length(op) == 3 && op[3] === false
+                    capture_types!(ir, op[2], args)
+                elseif op[1] === GlobalRef(Core, :getfield) && length(op) == 3 &&
                         op[2] === f && op[3] isa QuoteNode && isconcretetype(args[3]) &&
                         !ismutabletype(args[3])
                     fields[v] = op[3]
@@ -80,6 +82,7 @@ end
         # Leave the construction of closures to Julia. A threaded loop
         # can capture a parameter of a union type. Passing it through j
         # to determine its type can allocate at every order.
+        operands[1] === capture_type && continue
         if operands[1] isa GlobalRef && operands[1].mod === Core &&
                 operands[1].name in (:apply_type, :typeof, :_typeof_captured_variable, :ifelse)
             continue

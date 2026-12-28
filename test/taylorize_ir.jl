@@ -56,12 +56,20 @@ end
     return nothing
 end
 
+@taylorize function independent!(dx, x, p, t)
+    @inbounds @simd for i in eachindex(x)
+        dx[i] = x[i]^2 + sin(x[i] + t)
+    end
+    return nothing
+end
+
 @testset "Scalar equations and systems of ODEs" begin
     check_coefficients(decay, 0.25, nothing, 12)
     for T in (Float32, Float64)
         x0 = T[0.6, 1.2, 0.1, -0.5]
         check_coefficients(riccati, T(1), T(3), 16)
         check_coefficients(pendula!, x0, 2, 16)
+        check_coefficients(independent!, x0, nothing, 16)
         sol = taylorinteg(riccati, T(1), zero(T), one(T), 16, eps(T), T(3))
         @test eltype(sol.x) == T
         r = sqrt(T(3))
@@ -354,6 +362,77 @@ end
         dx[i] = x[i] * a[i]
     end
     return nothing
+end
+
+mutable struct ThreadedRates
+    rates::Union{Nothing,Vector{Float64}}
+    indices::Vector{Int}
+    calls::Matrix{Int}
+end
+
+function set_rate!(rates, t0, i, calls, column)
+    isnothing(rates) || (rates[i] = t0 + i)
+    return nothing
+end
+
+TI.TaylorizeIR.order_zero_only(::typeof(set_rate!)) = true
+
+# Count the calls to the specialized method, including those for which
+# there are no coefficients to compute.
+function (j::TI.TaylorizeIR.Jet)(k, n::Int, ::typeof(set_rate!), rates, t0, i, calls, column)
+    calls[i, column] += 1
+    iszero(k) && set_rate!(rates, t0, i, calls, column)
+    return nothing, n
+end
+
+@taylorize function threaded_rates!(dx, x, p, t)
+    rates = p.rates
+    indices = p.indices
+    calls = p.calls
+    t0 = constant_term(t)
+    Threads.@threads for i in eachindex(indices)
+        set_rate!(rates, t0, indices[i], calls, 1)
+    end
+    # The following two loops must still run at every order.
+    Threads.@threads for i in eachindex(x)
+        set_rate!(rates, t0, i, calls, 2)
+        dx[i] = x[i] * (isnothing(rates) ? 1.0 : rates[i])
+    end
+    Threads.@threads for i in eachindex(x)
+        dx[i] = dx[i] + x[i]^2
+        set_rate!(rates, t0, i, calls, 3)
+    end
+    return nothing
+end
+
+@taylorize function empty_threaded_loop!(dx, x, n, t)
+    # The name of the function is never used when n is zero.
+    Threads.@threads for i in 1:n
+        undefined_job!(i)
+    end
+    dx[1] = x[1]
+    return nothing
+end
+
+@testset "Threaded loops at order zero" begin
+    check_coefficients(empty_threaded_loop!, [0.5], 0, 4; threaded = true)
+    degree = 8
+    x0 = [0.1, 0.2, 0.3]
+    p = ThreadedRates(zeros(3), [3, 1, 2], zeros(Int, 3, 3))
+    args = TI.init_expansions(0.0, x0, degree)
+    rv = TI._allocate_jetcoeffs!(Val(threaded_rates!), args..., p)
+    check_coefficients(threaded_rates!, x0, p, degree; rv, threaded = true)
+    arrays = copy(rv.arrays)
+    for (t0, rates) in ((0.5, nothing), (1.0, zeros(3)))
+        p.rates = rates
+        fill!(p.calls, 0)
+        check_coefficients(threaded_rates!, x0, p, degree; t0, rv, threaded = true)
+        @test all(==(1), p.calls[:, 1])
+        @test all(==(degree), p.calls[:, 2:3])
+        # The same arrays store the loop bodies for either value of rates.
+        @test length(arrays) == length(rv.arrays)
+        @test all(a === b for (a, b) in zip(arrays, rv.arrays))
+    end
 end
 
 # Only the specialized method records the task executing each iteration.

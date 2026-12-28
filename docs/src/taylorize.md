@@ -380,6 +380,9 @@ Some considerations when using this version of the macro follow.
   parameters unchanged. Temporary arrays, dotted operations such as
   `sin.(x)`, and sums and products over arrays are supported. Do not retain
   references to temporary arrays between evaluations.
+- We can also use `@simd` and `@inbounds` in the equations of motion.
+  The operations on the Taylor coefficients need not be vectorized
+  and some bounds checks may remain in the method of `jetcoeffs!`.
 - In the example of the independent pendula we can replace `for i in 1:n`
   by `Threads.@threads for i in 1:n`. Each iteration updates a different
   pair of derivatives. As with the exported macro, the user must check
@@ -393,6 +396,12 @@ Some considerations when using this version of the macro follow.
   than the computation. With `:greedy` the groups may change from one
   order to the next, so the integrator uses the default method of
   `jetcoeffs!`.
+- In some cases a single call computes all the Taylor coefficients at
+  order zero. For instance, the evaluation of an ephemeris at a shifted
+  time gives the coefficients at all orders. If this is the only
+  operation in a threaded loop, the method can omit the loop at the
+  remaining orders. This requires a rule for the function being called.
+  A loop which also computes a derivative still runs at each order.
 - If a method of `jetcoeffs!` for a second system of ODEs is called within
   the equations, use separate arrays of Taylor expansions and separate
   auxiliary variables. All the coefficients of the initial conditions,
