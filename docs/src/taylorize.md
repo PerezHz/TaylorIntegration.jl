@@ -385,10 +385,14 @@ Some considerations when using this version of the macro follow.
   pair of derivatives. As with the exported macro, the user must check
   that the loop is thread-safe. The default schedule, `:dynamic` and
   `:static` are supported. In these cases each group of iterations reuses
-  its own temporary Taylor expansions at successive orders. With `:greedy`
-  the groups may change from one order to the next, so the integrator
-  uses the default method of `jetcoeffs!`. For short loops, starting and
-  waiting for the tasks at each order may take longer than the computation.
+  its own temporary Taylor expansions at successive orders.
+- In a call to `jetcoeffs!`, the first loop with the default or `:dynamic`
+  schedule starts the tasks. Subsequent loops and Taylor orders reuse
+  them. Julia schedules `:static` loops and loops within another threaded
+  loop separately. For short loops, waiting for the tasks may take longer
+  than the computation. With `:greedy` the groups may change from one
+  order to the next, so the integrator uses the default method of
+  `jetcoeffs!`.
 - If a method of `jetcoeffs!` for a second system of ODEs is called within
   the equations, use separate arrays of Taylor expansions and separate
   auxiliary variables. All the coefficients of the initial conditions,

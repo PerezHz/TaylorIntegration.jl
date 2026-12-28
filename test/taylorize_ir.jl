@@ -356,6 +356,62 @@ end
     return nothing
 end
 
+# Only the specialized method records the task executing each iteration.
+# The order captured before the loop must change even when the task is reused.
+record_task(args...) = 0
+(j::TI.TaylorizeIR.Jet)(k, n::Int, ::typeof(record_task)) = (k, n)
+function (j::TI.TaylorizeIR.Jet)(k, n::Int, ::typeof(record_task), p, i, captured, loop)
+    captured == k || error("Incorrect order in the threaded loop")
+    p.tasks[i, k+1, loop] = current_task()
+    i == p.fail && k == 2 && error("Failure in the threaded loop")
+    return k, n
+end
+
+@taylorize function threaded_tasks!(dx, x, p, t)
+    if !p.threaded
+        for i in eachindex(x)
+            dx[i] = sin(x[i]) + x[i]
+        end
+        return nothing
+    end
+    k = record_task()
+    Threads.@threads :dynamic for i in eachindex(x)
+        record_task(p, i, k, 1)
+        dx[i] = sin(x[i])
+    end
+    Threads.@threads for i in eachindex(x)
+        record_task(p, i, k, 2)
+        dx[i] = dx[i] + x[i]
+    end
+    return nothing
+end
+
+@testset "Reuse of tasks at successive orders" begin
+    # One iteration per group, including the case of a single thread.
+    nt = Threads.threadpoolsize()
+    degree = 8
+    x0 = fill(0.25, nt)
+    tasks = Array{Task}(undef, nt, degree, 2)
+    p = (; tasks, fail = 0, threaded = true)
+    # The first threaded call can occur after allocation.
+    serial = (; p..., threaded = false)
+    args = TI.init_expansions(0.0, x0, degree)
+    rv = TI._allocate_jetcoeffs!(Val(threaded_tasks!), args..., serial)
+    for fail in unique((1, nt))
+        @test_throws "Failure in the threaded loop" TI.jetcoeffs!(
+            Val(threaded_tasks!), args..., (; p..., fail), rv)
+        # All tasks started by jetcoeffs! must finish even on error.
+        @test all(t -> t === current_task() || istaskdone(t), tasks[:, 2, :])
+        check_coefficients(threaded_tasks!, x0, p, degree; rv, threaded = true)
+        for i in 1:nt
+            task = tasks[i, 1, 1]
+            @test all(t -> t === task, tasks[i, :, :])
+            @test task === current_task() || istaskdone(task)
+        end
+    end
+    check_coefficients(threaded_tasks!, x0, serial, degree; rv)
+end
+
 @testset "Threaded loops" begin
     output = TI.NonDenseOutput()
     u, v = variables(JetSpace(order = 2, variables = [:u, :v]))

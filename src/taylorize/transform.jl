@@ -19,45 +19,6 @@ the elements of a tuple or an array, as in `f(x, a...)`.
     return Core._apply_iterate(iter, apply, (j, k, n, f), args...)
 end
 
-"""
-    j(k, n, Threads.threading_run, body, static)
-
-Use the same temporary expansions for each group of iterations of a
-`Threads.@threads` loop at successive orders. Julia passes the index of
-the group to `body`. The thread executing it can change between orders.
-Each call to the loop, including a call within another loop, has its own
-array of auxiliary variables and counts of temporary expansions and arrays.
-"""
-function (j::Jet)(k, n::Int, ::typeof(Threads.threading_run), body::F, static::Bool) where {F}
-    nt = Threads.threadpoolsize()
-    if nt == 1 && Threads.threadpool() === :default
-        return @noinline j(k, n, body, 1)
-    end
-    tasks = workspace!(j, k, (nt,), Tuple{typeof(j),NTuple{3,Int}})
-    Threads.threading_run(static) do i
-        if iszero(k) && !isassigned(tasks, i)
-            tasks[i] = (Jet(j.time, j.rhs, j.aux, j), (0, 0, 0))
-        end
-        local_jet, count = tasks[i]
-        iszero(k) && reset!(local_jet, j.time)
-        local_jet.used = local_jet.ntime = 0
-        _, m = @noinline local_jet(k, 0, body, i)
-        used = (m, local_jet.used, local_jet.ntime)
-        check_count(k, used, count)
-        iszero(k) && (tasks[i] = (local_jet, used))
-        return nothing
-    end
-    return nothing, n
-end
-
-# The greedy scheduler distributes iterations through a channel. An iteration
-# can then use a different expansion at the next order. Stop before starting
-# the task which fills the channel.
-function (j::Jet)(k, n::Int, ::typeof(Core.kwcall), kw::NamedTuple, ::Type{<:Channel},
-        f::Function, size::Integer)
-    throw(ArgumentError("Use the default or static schedule for threaded loops"))
-end
-
 # IRTools.@dynamo supplies the argument types of j(k, n, f, args...).
 # Retrieve Julia's intermediate representation of f(args...) so that the
 # same method is used with or without the macro, including typed arguments.
@@ -116,10 +77,13 @@ end
     for (v, st) in ir
         IRTools.isexpr(st.expr, :call) || continue
         operands = st.expr.args
-        # Type construction needs no Taylor coefficients. Splatting the
-        # arguments through apply can lose the type of a closure when
-        # it captures many variables.
-        operands[1] === GlobalRef(Core, :apply_type) && continue
+        # Leave the construction of closures to Julia. A threaded loop
+        # can capture a parameter of a union type. Passing it through j
+        # to determine its type can allocate at every order.
+        if operands[1] isa GlobalRef && operands[1].mod === Core &&
+                operands[1].name in (:apply_type, :typeof, :_typeof_captured_variable, :ifelse)
+            continue
+        end
         # Core operations such as getfield already have inline methods.
         # Going through apply here can lose the type of the offset inside
         # a function with captured variables.

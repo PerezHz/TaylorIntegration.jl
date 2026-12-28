@@ -17,6 +17,21 @@ using ..TaylorIntegration: Taylor1, TaylorN, order
 const TS = TI.TaylorSeries
 
 """
+    Worker()
+
+Auxiliary variables for a task executing one group of iterations.
+The calling task sets `ready` when the loop body is available. The
+worker clears it when the iterations are complete.
+"""
+mutable struct Worker
+    @atomic ready::Bool
+    task::Union{Nothing,Task}
+    loop::Union{Nothing,Vector}
+end
+
+Worker() = Worker(false, nothing, nothing)
+
+"""
     Jet(t, rhs, x = t, parent = nothing)
     (j::Jet)(k, n, f, args...)
 
@@ -35,6 +50,7 @@ the temporary expansions of the time type stored in `times`.
 create them. At each order `used` counts the arrays used so far.
 Each task of a threaded loop has its own auxiliary variables. It can
 also use the arrays allocated by the enclosing equations in `parent`.
+The outermost loops share the tasks in `workers` during a call to `jetcoeffs!`.
 
 Calling `j` computes the coefficient of order `k` of `f(args...)`. Here
 `n` is the number of temporary Taylor expansions already used at this
@@ -60,6 +76,8 @@ mutable struct Jet{T,S} <: TI.AbstractRetAlloc{Taylor1{T}}
     const shifts::Vector{Pair{Taylor1{S},Bool}}
     time::Taylor1{S}
     const parent::Union{Nothing,Jet{T,S}}
+    workers::Union{Nothing,Vector{Worker}}
+    in_step::Bool
 end
 
 function Jet(t::Taylor1{S}, rhs::Vector{Taylor1{T}}, x::Taylor1{T} = t, parent = nothing) where {T,S}
@@ -69,7 +87,7 @@ function Jet(t::Taylor1{S}, rhs::Vector{Taylor1{T}}, x::Taylor1{T} = t, parent =
     shifts = T === S ? complete : Pair{Taylor1{S},Bool}[]
     return Jet(
         order(t), tmp, times, 0, zero(x), rhs, Array[], Int[], 0, Base.IdSet{Array}(),
-        complete, shifts, t, parent,
+        complete, shifts, t, parent, nothing, false,
     )
 end
 
@@ -147,6 +165,7 @@ end
 include("rules.jl")
 include("arrays.jl")
 include("nested.jl")
+include("threads.jl")
 include("transform.jl")
 
 """
@@ -292,7 +311,9 @@ macro taylorize(ex)
         end
         function TI.jetcoeffs!(::Val{$f}, t::Taylor1{S}, $(args...), params::P,
                 rv::Jet{T,S}) where {S<:AbstractFloat,T<:Union{Real,TaylorN{S}},P}
-            return coefficients!($f, t, $(vars...), params, rv)
+            return with_workers(rv) do
+                coefficients!($f, t, $(vars...), params, rv)
+            end
         end
     end
 end

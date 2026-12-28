@@ -350,9 +350,9 @@ Constructing a `PropagationBuffer` for `NEOs.nongravs!` can already compile
 its method of `jetcoeffs!`. To obtain the same dynamical parameters before
 timing either method we use a function calling the serial equations without
 the macro. We also use this function for the reference integration.
-With two threads the method shipped by NEOs.jl reuses the same tasks at
-successive orders. The IR method follows the `Threads.@threads` loops
-in the equations and starts the tasks again at each order.
+With two threads the method shipped by NEOs.jl and the IR method both
+reuse tasks at successive orders. The IR method follows the
+`Threads.@threads` loops in the equations.
 
 The script measures the first call to `init_cache`, the first solve and
 the time spent compiling during both calls. It then checks the coefficients
@@ -520,27 +520,88 @@ This check takes place before starting the task that supplies the loop
 indices through a `Channel`. Other calls to the same `Channel` constructor
 with a function, a size and keyword arguments are also unsupported.
 
+In [threads.jl](../../src/taylorize/threads.jl) each call to `jetcoeffs!`
+starts tasks only when it reaches a loop with the default or `:dynamic`
+schedule. If the calling task belongs to the default thread pool, it
+runs the first group of iterations. Otherwise, all groups run on new
+tasks in the default pool. Each subsequent loop uses the same tasks
+and its own auxiliary variables. This also works if the equations
+contain no threaded loop during allocation and use one in a later step.
+Julia schedules `:static` and nested threaded loops separately.
+
+The values captured by the loop body can change with the order.
+We store the current body in a temporary vector with the corresponding
+element type. Setting `ready` to `true` tells a worker that the body is
+available. The worker sets it to `false` after computing the coefficients
+of its group. Only then can the calling task use the results and empty
+the vector. These assignments and the corresponding reads are atomic.
+For short loops the tasks check the flag directly before yielding to
+Julia's scheduler. On return from `jetcoeffs!`, including in case of an
+error, all tasks started by the method have finished.
+
 [threaded.jl](threaded.jl) checks the coefficients of 16 and 2,048
 independent equations against the default method. It compares the two
 macros on the same threaded loop and also measures the serial IR method
-at order 16. The timings exclude compilation.
+at order 16. Append `--orders` to compare orders 4, 16 and 32. The
+timings exclude compilation.
 
 ```sh
 julia --project=benchmark/taylorize_ir -t 2 benchmark/taylorize_ir/threaded.jl
 julia --project=benchmark/taylorize_ir -t 2 benchmark/taylorize_ir/threaded.jl --reverse
 ```
 
-We ran the two commands above consecutively on Julia 1.13.2. The table
-gives the two median times per call to `jetcoeffs!` in μs. With two
-threads, both threaded methods made 208 allocations per call. With one
-thread, the IR method executed the loop directly without allocations.
+To include the previous IR method, instantiate the benchmark environment
+at `9cd61fda` in another checkout. Run the same script with
+`--project` pointing to that environment. The output includes the path
+of TaylorIntegration.jl, the size of the default thread pool and the
+pool of the calling task.
 
-| Equations | Exported `@taylorize`, threaded | IR, serial | IR, threaded |
+### Reuse of tasks at successive orders
+
+With Julia 1.13.2 and two threads in the default pool, the calling task
+belonged to the interactive pool. At orders 4, 16 and 32 the exported
+macro and the IR method at `9cd61fda` made 52, 208 and 416 allocations
+per call to `jetcoeffs!`, respectively. Reusing the tasks gave 10
+allocations (704 bytes) at all three orders. With four threads at order
+16 the count decreased from 368 to 20.
+
+The table gives the median times in μs per call to `jetcoeffs!` at
+order 16 with two threads. We ran the methods in both orders, one Julia
+process at a time. The exported macro and the serial method were run
+in both checkouts. We give the range of the medians in each case.
+
+| Equations | Exported `@taylorize`, threaded | IR at `9cd61fda`, threaded | IR reusing tasks | IR, serial |
+|:--|--:|--:|--:|--:|
+| 16 | 85.25–85.29 | 85.29 | 19.92 | 4.46–4.50 |
+| 2,048 | 952.58–973.29 | 805.33–829.04 | 689.33–716.00 | 934.17–938.33 |
+
+For 16 equations the serial method was still faster. In a separate
+run of [benchmarks.jl](benchmarks.jl) with one thread, all 18 problems
+gave the same times and states with zero allocations per preallocated
+integration for both IR methods. The median ratio of solve times to
+those at `9cd61fda` was 1.016. This run overlapped with the tests.
+
+We also ran [neos_latency.jl](neos_latency.jl) with two threads and
+NEOs 0.46.3. The method in NEOs already reuses tasks. Each entry gives
+the elapsed time in seconds for cache initialization and the first
+solve in a fresh Julia process, followed by the median time in
+milliseconds for subsequent integrations of five steps.
+
+| Initial conditions | NEOs (s, ms) | IR at `9cd61fda` (s, ms) | IR reusing tasks (s, ms) |
 |:--|--:|--:|--:|
-| 16 | 86.42, 85.29 | 4.96, 4.46 | 85.29, 85.29 |
-| 2,048 | 967.92, 945.96 | 961.79, 941.71 | 814.21, 830.12 |
+| `Float64` | 24.71, 0.686 | 8.84, 3.201 | 10.30, 0.786 |
+| `TaylorN` | 36.73, 20.58 | 17.91, 23.81 | 17.97, 19.34 |
 
-### Compilation of large systems
+For both types of initial conditions the coefficients, step times and
+states agreed exactly with the serial reference. A call to `jetcoeffs!`
+made 190 allocations with the method in NEOs, 1,560 with the previous
+IR method and 175 when reusing tasks. There is still a cost to waiting
+for each group of iterations, particularly for real initial conditions.
+The timings depend on the other tasks running at the same time. For
+instance, when running the tests concurrently, the last column gave
+1.080 ms and 20.31 ms for the two integrations after compilation.
+
+### Compilation of large systems at `9cd61fda`
 
 We used Julia 1.13.2 on one thread, TaylorSeries 0.23.6, IRTools 0.4.27,
 NEOs 0.46.3 and PlanetaryEphemeris 0.15.1. The first column of measurements
@@ -594,7 +655,8 @@ The coefficients, step times and states agreed exactly with the serial
 reference in all four cases. A call to `jetcoeffs!` made 190 allocations
 with the NEOs method and 1,560 with the IR method for either coefficient
 type. The latter count was 30,631 before keeping the type of the offset
-known to Julia. Each order still starts tasks for the six threaded loops.
+known to Julia. At this revision each order still started tasks for the
+six threaded loops.
 For the real initial conditions the serial method was faster with both
 macros. For jet transport the work per iteration was larger and both
 methods benefited from threading.
