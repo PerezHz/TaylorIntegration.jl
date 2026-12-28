@@ -374,11 +374,14 @@ Some considerations when using this version of the macro follow.
   polynomials. This order can differ from the order of the integration.
   For `TaylorN` polynomials use the same variables as well. The macro
   also works with real coefficients such as `Taylor1S` from NEOs.jl.
-- With `Taylor1` initial conditions, a polynomial parameter and the
-  expansion of the time can have the same type. For example, in
-  `p * x[1]` the coefficients of the parameter `p` must all be known
-  at order zero. If we replace `p` by the temporary expansion `sin(t)`,
-  the integrator issues a warning and uses the default method.
+- With `Taylor1` initial conditions, a polynomial parameter `p` and the
+  time `t` can have the same type and order. In `sin(p) * x[1]` all the
+  coefficients of `sin(p)` are computed at order zero. In `sin(t) * x[1]`
+  the coefficients of `sin(t)` are computed at successive orders in time.
+  For the latter equation with initial condition `1 + ξ` at `t = 0`, we can
+  check the solution against `(1 + ξ) * exp(1 - cos(t))` at real values of
+  `t`. With `parse_eqs = false`, TaylorSeries treats the factor `sin(t)`
+  in this product as a polynomial in `ξ` independent of time.
 - At each step the equations must perform the same operations on the same
   variables at every order. A condition may depend on a parameter or on
   `constant_term(x[i])`. The number of iterations of a loop may change

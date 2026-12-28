@@ -749,6 +749,17 @@ end
     return nothing
 end
 
+@taylorize function threaded_modulated!(dx, x, p, t)
+    a = sin(t)
+    Threads.@threads for i in eachindex(x)
+        dx[i] = x[i] * a
+    end
+    return nothing
+end
+
+@taylorize parameter_rate(x, p, t) = sin(p + 1) * x
+@taylorize linear_rate(x, p, t::Taylor1{<:Real}) = (t + p) * x
+
 @testset "Jet transport with Taylor1" begin
     ξ = Taylor1(2)
     q0 = [0.25 + ξ, zero(ξ)]
@@ -767,13 +778,56 @@ end
     x[1].coeffs[3] = Taylor1(3)
     @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), t, x, dx, 1, rv)
 
-    # Equal orders do not make a temporary expansion in time a parameter.
-    x0 = [1.0 + Taylor1(6)]
-    t, x, dx = TI.init_expansions(0.0, x0, 6)
-    @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(modulated!), t, x, dx, nothing)
-    cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
-        TI.NonDenseOutput(), 0.0, x0, 100, 6, modulated!, nothing)
-    @test cache.parse_eqs === Val(false)
+    # The time and a polynomial parameter may have the same type and order.
+    # In the product sin(t) * x[1], TaylorSeries treats sin(t) as a
+    # coefficient of x[1]. Compare with the exact solution instead.
+    output = TI.NonDenseOutput()
+    for m in (2, 8)
+        ξ = Taylor1(m)
+        x0 = [1 + ξ]
+        cache = @test_logs TI.init_cache(output, 0.0, x0, 100, 8, modulated!, nothing)
+        @test cache.parse_eqs === Val(true)
+        rv = cache.rv
+        for t0 in (0.0, 0.25)
+            t, x, dx = TI.init_expansions(t0, x0, 8)
+            TI.jetcoeffs!(Val(modulated!), t, x, dx, nothing, rv)
+            h = exp(cos(t0) - cos(t))
+            @test all(k -> x[1][k] ≈ h[k] * x0[1], 0:8)
+            @test (@allocated TI.jetcoeffs!(Val(modulated!), t, x, dx, nothing, rv)) == 0
+            sol = taylorinteg!(output, modulated!, x0, t0, 1.0, 1e-14, cache, nothing)
+            @test sol.x[end, 1] ≈ exp(cos(t0) - cos(1.0)) * x0[1]
+        end
+
+        # A function of a parameter is still independent of time.
+        check_coefficients(parameter_rate, x0[1], ξ, 8; t0 = 0.0)
+        t, y = TI.init_expansions(0.0, x0[1], 8)
+        rv = TI._allocate_jetcoeffs!(Val(linear_rate), t, y, ξ)
+        TI.jetcoeffs!(Val(linear_rate), t, y, ξ, rv)
+        @test y[1] == ξ * x0[1]
+        @test y[2] == (1 + ξ^2) * x0[1] / 2
+    end
+
+    # Operations on a polynomial parameter use all its coefficients at
+    # order zero, including those needed by the auxiliary expansion.
+    t, y = TI.init_expansions(0.25, 1 + ξ, 8)
+    j = TI._allocate_jetcoeffs!(Val(linear_rate), t, y, ξ)
+    p = 1 + ξ
+    for (op, args) in ((exp, (ξ,)), (atan, (p,)), (^, (p, -2)), (/, (ξ, p)))
+        a, _ = j(0, 0, op, args...)
+        @test a ≈ op(args...)
+    end
+    for (op, args) in ((log, (ξ,)), (asin, (p,)), (^, (ξ, -1)), (/, (1, ξ)))
+        @test_throws DomainError j(0, 0, op, args...)
+    end
+    a, _ = j(0, 0, atan, t, p)
+    @test a[0] ≈ atan(t[0] / p)
+
+    # A threaded loop may use an expansion computed outside the loop.
+    q = [1 + ξ, 2 - ξ]
+    t, x, dx = TI.init_expansions(0.0, q, 8)
+    rv = TI._allocate_jetcoeffs!(Val(threaded_modulated!), t, x, dx, nothing)
+    TI.jetcoeffs!(Val(threaded_modulated!), t, x, dx, nothing, rv)
+    @test all(i -> x[i][2] == q[i] / 2, eachindex(x))
 end
 
 @static if VERSION >= v"1.11"

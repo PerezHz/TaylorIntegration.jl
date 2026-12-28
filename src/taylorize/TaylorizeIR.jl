@@ -300,7 +300,11 @@ those in other functions, are used to compute the Taylor coefficients.
 The coefficients of the time are real and those of the dependent
 variables can be real or complex. For jet transport use Taylor1 or
 TaylorN polynomials of the same order and in the same variables.
-Use `parse_eqs = false` to check the solution with the default method.
+With Taylor1 initial conditions, the macro distinguishes expansions
+in time from polynomial parameters of the same type. In this case a
+product such as `sin(t) * x[1]` can give a different result with
+`parse_eqs = false`. See [Calling other functions from the equations
+of motion](@ref taylorize_ir).
 """
 macro taylorize(ex)
     ex isa Expr && ex.head in (:function, :(=)) ||
