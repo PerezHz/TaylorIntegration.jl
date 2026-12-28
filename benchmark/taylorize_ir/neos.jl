@@ -2,7 +2,7 @@
 
 using TaylorIntegration
 const TI = TaylorIntegration
-include("TaylorizeIR.jl")
+import TaylorIntegration: TaylorizeIR
 include("measure.jl")
 include("neos_model.jl")
 

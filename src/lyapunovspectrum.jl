@@ -479,7 +479,7 @@ function lyap_taylorinteg!(
     q0::Vector{U},
     trange::AbstractVector{T},
     abstol::T,
-    rv::RetAlloc{Taylor1{U}},
+    rv::AbstractRetAlloc{Taylor1{U}},
     cache::LyapunovSpectrumTRangeCache,
     params,
     jacobianfunc!;
@@ -495,7 +495,7 @@ function lyap_taylorinteg!(
     t0::T,
     tmax::T,
     abstol::T,
-    rv::RetAlloc{Taylor1{U}},
+    rv::AbstractRetAlloc{Taylor1{U}},
     cache::AbstractLyapunovCache,
     params,
     jacobianfunc!::J;

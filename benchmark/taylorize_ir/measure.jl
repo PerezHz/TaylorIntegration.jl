@@ -14,7 +14,7 @@ function measure(f::F, x, p, tf, order, abstol) where {F}
     solve = @benchmark taylorinteg!(Val(false), $f, $x, 0.0, $tf, $abstol, $cache, $p;
         copy_solution = Val(false)) samples=2001 evals=1 seconds=1
     tmp = hasproperty(cache.rv, :tmp) ? string(length(cache.rv.tmp)) : "-"
-    return (; sol, specialized, tmp, setup = median(setup), solve = median(solve))
+    return (; sol, specialized, ir = cache.rv isa TaylorizeIR.Jet, tmp, setup = median(setup), solve = median(solve))
 end
 
 @show VERSION Threads.nthreads() pkgversion(TI) pkgversion(TI.TaylorSeries) pkgversion(IRTools)
@@ -32,7 +32,7 @@ function compare(label, variants, x, p, tf; order=28, abstol=1e-18, parsed=true)
     results = reverse_order ? reverse(trials) : trials
     ref = first(results)
     @assert ref.specialized == parsed
-    @assert last(results).specialized
+    @assert last(results).specialized && last(results).ir
     for (name, result) in zip(keys(variants), results)
         (; sol, specialized, tmp, setup, solve) = result
         @assert sol.t == ref.sol.t && sol.x == ref.sol.x

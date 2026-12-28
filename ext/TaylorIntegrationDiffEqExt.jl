@@ -27,7 +27,7 @@ struct TaylorMethodParams <: TaylorAlgorithm
     parse_eqs::Bool
 end
 
-using TaylorIntegration: RetAlloc
+using TaylorIntegration: AbstractRetAlloc, RetAlloc
 import TaylorIntegration: TaylorMethod, update_jetcoeffs_cache!
 
 TaylorMethod(order; parse_eqs = true) = TaylorMethodParams(order, parse_eqs) # set `parse_eqs` to `true` by default
@@ -54,11 +54,11 @@ struct TaylorMethodCache{uType,rateType,tTType,uTType,PE,RV} <: ODEqCore.Ordinar
     rv::RV
 end
 
-struct TaylorMethodConstantCache{tTType,uTType,PE} <: ODEqCore.OrdinaryDiffEqConstantCache
+struct TaylorMethodConstantCache{tTType,uTType,PE,RV} <: ODEqCore.OrdinaryDiffEqConstantCache
     tT::tTType
     uT::uTType
     parse_eqs::PE
-    rv::RetAlloc{uTType}
+    rv::RV
 end
 
 function ODEqCore.alg_cache(
@@ -370,7 +370,7 @@ end
     t,
     x::Taylor1{U},
     params,
-    rv::RetAlloc{Taylor1{U}},
+    rv::AbstractRetAlloc{Taylor1{U}},
 ) where {U} = TaylorIntegration.__jetcoeffs!(Val(false), unwrapped_f(f.f), t, x, params, rv)
 @inline TaylorIntegration.__jetcoeffs!(
     ::Val{true},
@@ -378,7 +378,7 @@ end
     t,
     x::Taylor1{U},
     params,
-    rv::RetAlloc{Taylor1{U}},
+    rv::AbstractRetAlloc{Taylor1{U}},
 ) where {U} = TaylorIntegration.__jetcoeffs!(Val(true), unwrapped_f(f.f), t, x, params, rv)
 @inline TaylorIntegration.__jetcoeffs!(
     ::Val{false},
@@ -388,7 +388,7 @@ end
     dx,
     xaux,
     params,
-    rv::RetAlloc{Taylor1{U}},
+    rv::AbstractRetAlloc{Taylor1{U}},
 ) where {U,N} = TaylorIntegration.__jetcoeffs!(Val(false), unwrapped_f(f.f), t, x, dx, xaux, params, rv)
 @inline TaylorIntegration.__jetcoeffs!(
     ::Val{true},
@@ -398,7 +398,7 @@ end
     dx,
     xaux,
     params,
-    rv::RetAlloc{Taylor1{U}},
+    rv::AbstractRetAlloc{Taylor1{U}},
 ) where {U,N} = TaylorIntegration.__jetcoeffs!(Val(true), unwrapped_f(f.f), t, x, dx, xaux, params, rv)
 
 # NOTE: DynamicalODEFunction assumes x is a vector

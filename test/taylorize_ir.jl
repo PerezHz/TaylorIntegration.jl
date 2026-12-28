@@ -1,0 +1,373 @@
+# This file is part of the TaylorIntegration.jl package; MIT licensed
+
+module TestTaylorizeIR
+
+using TaylorIntegration
+using TaylorIntegration.TaylorizeIR: @taylorize
+using Test
+
+const TI = TaylorIntegration
+
+# Compare the coefficients with those obtained without parsing the equations.
+# The last coefficient of each derivative is not computed by jetcoeffs!.
+function check_coefficients(
+    f::F, x0, p::P, degree; t0 = zero(eltype(x0)), rv = nothing,
+) where {F,P}
+    args = TI.init_expansions(t0, x0, degree)
+    ref = TI.init_expansions(t0, x0, degree)
+    if isnothing(rv)
+        rv = TI._allocate_jetcoeffs!(Val(f), args..., p)
+    end
+    @test rv isa TI.TaylorizeIR.Jet
+    TI.jetcoeffs!(Val(f), args..., p, rv)
+    if x0 isa AbstractVector
+        TI.jetcoeffs!(f, ref..., similar(ref[2]), p)
+        for i in eachindex(x0)
+            @test args[2][i].coeffs ≈ ref[2][i].coeffs
+            @test args[3][i][0:degree-1] ≈ ref[3][i][0:degree-1]
+        end
+    else
+        TI.jetcoeffs!(f, ref..., p)
+        @test args[2].coeffs ≈ ref[2].coeffs
+    end
+    @test (@allocated TI.jetcoeffs!(Val(f), args..., p, rv)) == 0
+    return rv
+end
+
+@taylorize riccati(x::Taylor1{T}, p::T, t::Taylor1{T}) where {T} = p - x^2
+@taylorize scalar(x, f, t) = f(x)
+@taylorize decay(x, p, t; rate = 2) = -rate * x
+
+force(q::Taylor1) = -sin(q)
+
+function pendulum!(dx, x, n, i)
+    dx[i] = x[n+i]
+    dx[n+i] = force(x[i])
+    return nothing
+end
+
+@taylorize function pendula!(dx, x, n, t; indices = 1:n)
+    for i in indices
+        pendulum!(dx, x, n, i)
+    end
+    return nothing
+end
+
+@testset "Scalar equations and systems of ODEs" begin
+    check_coefficients(decay, 0.25, nothing, 12)
+    for T in (Float32, Float64)
+        x0 = T[0.6, 1.2, 0.1, -0.5]
+        check_coefficients(riccati, T(1), T(3), 16)
+        check_coefficients(pendula!, x0, 2, 16)
+        sol = taylorinteg(riccati, T(1), zero(T), one(T), 16, eps(T), T(3))
+        @test eltype(sol.x) == T
+        r = sqrt(T(3))
+        @test last(sol.x) ≈ r * tanh(r + atanh(inv(r)))
+    end
+    for f in (exp, expm1, log, log1p, sqrt, abs, abs2, inv, deg2rad, rad2deg,
+            sinpi, cospi, tan, asin, acos, atan, sinh, cosh, tanh, asinh, atanh)
+        check_coefficients(scalar, 0.25, f, 12)
+    end
+    check_coefficients(scalar, 1.25, acosh, 12)
+    for (f, x0) in ((log1p, -1.0), (inv, 0.0), (atanh, 1.0))
+        t, x = TI.init_expansions(0.0, x0, 8)
+        @test_throws DomainError TI._allocate_jetcoeffs!(Val(scalar), t, x, f)
+    end
+
+    # The event function uses a derivative computed in a nested call.
+    g(dx, x, p, t) = (true, dx[1])
+    x0 = [0.6, 1.2, 0.1, -0.5]
+    for times in ((0.0, 10.0), (0.0:0.25:10.0,))
+        sol = taylorinteg(pendula!, x0, times..., 20, 1e-16, 2; g)
+        ref = taylorinteg(pendula!, x0, times..., 20, 1e-16, 2; g, parse_eqs = false)
+        @test sol.t ≈ ref.t
+        @test sol.x ≈ ref.x
+        @test !isempty(sol.tevents)
+        @test sol.tevents ≈ ref.tevents
+        @test sol.xevents ≈ ref.xevents
+    end
+end
+
+@taylorize total(x, p, t) = x + sum(p)
+@taylorize function total!(dx, x, p, t)
+    dx[1] = x[1] + sum(p)
+    return nothing
+end
+@taylorize products_sum(x, p, t) = (x * t + x^2) - (t - x)
+@taylorize quotient(x, p, t) = t - x / (1 + x)
+@taylorize power(x, p, t) = x^p
+
+@taylorize function twice(x, p, t)
+    y = x * x
+    z = t - y
+    return z * y
+end
+
+@taylorize function repeated(x, p, t)
+    y = t * x
+    s = x
+    for i in 1:p
+        s += y
+    end
+    return s
+end
+
+function write_sines!(a, q, write)
+    function fill_sines!()
+        write || return nothing
+        for i in eachindex(q)
+            a[i] = sin(q[i])
+        end
+        return nothing
+    end
+    return fill_sines!()
+end
+
+@taylorize function captured!(dq, q, p, t)
+    a = p[1] ? similar(q) : q
+    write_sines!(a, q, p[2])
+    dq .= a
+    return nothing
+end
+
+@testset "Reuse of temporary Taylor expansions" begin
+    # The final subtraction can use the sum, which in turn uses the product.
+    j = check_coefficients(products_sum, 0.25, nothing, 16)
+    @test length(j.tmp) == 3
+    # A quotient needs its lower coefficients. The other two products
+    # are read twice or used in a loop, respectively.
+    check_coefficients(quotient, 0.25, nothing, 16)
+    check_coefficients(twice, 0.25, nothing, 16)
+    check_coefficients(repeated, 0.25, 4, 16)
+    # Integer and non-integer exponents require the same workspace.
+    rv = check_coefficients(power, 0.5, 2.0, 16)
+    check_coefficients(power, 0.5, 1.5, 16; rv)
+    @test length(rv.tmp) == 1
+    for n in (2, 8, 32)
+        p = [Taylor1([0.125, 0.25], 16) for _ in 1:n]
+        j = check_coefficients(total, 0.25, p, 16)
+        @test length(j.tmp) == 2 # one for sum(p) and one for x + sum(p)
+        # In the default method the fifth argument is the auxiliary array.
+        check_coefficients(total!, [0.25], p, 16)
+        @test all(a -> a[0] == 0.125 && a[1] == 0.25, p)
+    end
+end
+
+@testset "Assignments to captured arrays" begin
+    q = [0.2, 0.3, 0.5, 0.7]
+    j = check_coefficients(captured!, q, (true, true), 16)
+    # A later step may read q through the same helper but may not modify it.
+    args = TI.init_expansions(0.0, q, 16)
+    TI.jetcoeffs!(Val(captured!), args..., (false, false), j)
+    ref = TI.init_expansions(0.0, q, 16)
+    TI.jetcoeffs!(captured!, ref..., similar(ref[2]), (false, false))
+    @test args[2] == ref[2]
+    @test_throws ArgumentError TI.jetcoeffs!(Val(captured!), args..., (false, true), j)
+    @test args[2] == ref[2]
+end
+
+@taylorize function linear!(dx, x, a, t)
+    dx[1] = a * x[1]
+    return nothing
+end
+
+@testset "Lyapunov spectrum" begin
+    function jacobian!(jac, x, a, t)
+        jac[1, 1] = a + zero(x[1])
+        return nothing
+    end
+    for times in ((0.0, 1.0), (0.0:0.25:1.0,))
+        sol = @test_logs lyap_taylorinteg(linear!, [1.0], times..., 16, 1e-14, 0.5, jacobian!)
+        @test sol.x[:, 1] ≈ exp.(0.5 .* sol.t)
+        @test sol.λ[2:end, 1] ≈ fill(0.5, length(sol.t)-1)
+    end
+end
+
+@taylorize function coupled!(dx, x, n, t)
+    for i in eachindex(x)
+        a = similar(x, n)
+        for j in 1:n
+            a[j] = x[j] - x[i]
+        end
+        dx[i] = sum(sin, a)
+    end
+    return nothing
+end
+
+@taylorize function phases!(dx, x, p, t)
+    a = zeros(eltype(x), size(x))
+    a .= x .+ t
+    s = mapreduce(sin, +, a)
+    c = cos.(a)
+    dx .= c .* s .+ prod(x)
+    return nothing
+end
+
+@taylorize function slices!(dx, x, p, t)
+    a = x[1:2]
+    b = view(x, 3:4)
+    v = similar(a, (2, 2))
+    v .= a .+ t
+    dx[1:2] .= v[:, 1] .* b
+    dx[3:4] .= sin.(a) .- b .^ 2
+    return nothing
+end
+
+@taylorize function indexed!(dx, x, indices, t)
+    a = similar(x)
+    for j in eachindex(indices)
+        i = indices[j]
+        a[i] = x[j] * t
+        dx[j] = a[i]
+    end
+    return nothing
+end
+
+@testset "Temporary arrays" begin
+    x0 = [0.2, -0.7, -0.1, 0.9]
+    check_coefficients(phases!, x0, nothing, 12)
+    check_coefficients(slices!, x0, nothing, 12)
+    check_coefficients(coupled!, x0, 2, 12)
+    output = TI.NonDenseOutput()
+    cache = TI.init_cache(output, 0.0, x0, 100, 12, coupled!, 1)
+    @test cache.parse_eqs === Val(true)
+    # Change the length of the temporary arrays between integrations.
+    for n in (4, 1, 3)
+        sol = taylorinteg!(output, coupled!, x0, 0.0, 0.5, 1e-14, cache, n)
+        ref = taylorinteg(coupled!, x0, 0.0, 0.5, 12, 1e-14, n; parse_eqs = false)
+        @test sol.t ≈ ref.t
+        @test sol.x ≈ ref.x
+    end
+
+    # A second assignment to a[i] must preserve the first derivative.
+    rv = check_coefficients(indexed!, x0, [1, 2, 3, 4], 12)
+    for indices in ([1, 1, 2, 2], [4, 3, 2, 1], [1, 2, 3, 4])
+        check_coefficients(indexed!, x0, indices, 12; rv)
+    end
+end
+
+TI.@taylorize function oscillator!(dx, x, p, t)
+    dx[1] = x[2]
+    dx[2] = t - x[1]
+    return nothing
+end
+
+@taylorize function delayed!(dx, x, p, t)
+    rv, delay = p
+    u = Taylor1(TI.TaylorSeries.numtype(t), order(t))
+    a = [Taylor1(constant_term(x[i]), order(t)) for i in eachindex(x)]
+    b = [Taylor1(constant_term(dx[i]), order(t)) for i in eachindex(x)]
+    before = a[1] + 1
+    alias = a[1]
+    TI.jetcoeffs!(Val(oscillator!), t, a, b, nothing, rv)
+    y = evaluate(a, u - delay)
+    dx[1] = y[1] + before
+    dx[2] = alias + b[2] + y[2]
+    return nothing
+end
+
+@taylorize function aliased!(dx, x, rv, t)
+    a = [Taylor1(constant_term(x[i]), order(t)) for i in eachindex(x)]
+    b = copy(a)
+    TI.jetcoeffs!(Val(oscillator!), t, a, b, nothing, rv)
+    dx .= a
+    return nothing
+end
+
+@testset "Nested calls to jetcoeffs!" begin
+    x0 = [0.25, 0.5]
+    args = TI.init_expansions(0.0, x0, 12)
+    inner = TI._allocate_jetcoeffs!(Val(oscillator!), args..., nothing)
+    rv = check_coefficients(delayed!, x0, (inner, 0.25), 12)
+    for t0 in (0.5, -0.25)
+        check_coefficients(delayed!, x0 .+ t0, (inner, 0.5), 12; t0, rv)
+    end
+    @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(aliased!), args..., inner)
+end
+
+@testset "Evaluation at a shifted time" begin
+    for T in (Float32, Float64)
+        a = Taylor1(T[0.25, -1, 0.1, -0.0, -0.5, 0.125], 5)
+        t = Taylor1(T, order(a))
+        j = TI.TaylorizeIR.Jet(t, Taylor1{T}[])
+        push!(j.complete, a => false)
+        # Use the same storage for constant, linear and nonlinear arguments.
+        # The coefficient of highest order can affect even the constant term.
+        for shift in (t - T(0.25), T(0.5) - 2t, one(t), t + t^2, t)
+            j.time = shift
+            j.used = 0
+            y, _ = j(0, 0, evaluate, [a], shift)
+            @test isequal(only(y).coeffs, evaluate(a, shift).coeffs)
+        end
+        # Multiplying an infinite coefficient by zero gives NaN.
+        a[end] = T(Inf)
+        j.used = 0
+        y, _ = j(0, 0, evaluate, [a], t)
+        @test isequal(only(y).coeffs, evaluate(a, t).coeffs)
+    end
+end
+
+# As in one of the loops in DE430!, construct a type with 36 parameters.
+@eval @taylorize function many_parameters(x, p, t)
+    S = typeof(x)
+    T = Tuple{$(repeat([:S, :Int], 18)...)}
+    return fieldcount(T) * x
+end
+
+@taylorize read_tail(x, p, t) = x[1] > 0 ? sin(x) : cos(x)
+@taylorize state_order(x, p, t) = order(x) * x
+@taylorize unsupported(x, p, t) = mod2pi(x)
+@taylorize function overwrite!(dx, x, p, t)
+    x[:] = copy(x)
+    dx .= x
+    return nothing
+end
+
+@taylorize function threaded!(dx, x, p, t)
+    Threads.@threads for i in eachindex(x)
+        dx[i] = sin(x[i])
+    end
+    return nothing
+end
+
+@testset "Type parameters and unsupported operations" begin
+    @test_throws ArgumentError macroexpand(@__MODULE__, :(@taylorize x -> x))
+    @test_throws ArgumentError macroexpand(@__MODULE__, :(@taylorize x = 1))
+    @test_throws ArgumentError macroexpand(@__MODULE__, :(@taylorize f(x, t) = x))
+    check_coefficients(many_parameters, 0.3, nothing, 8)
+    t, x = TI.init_expansions(0.0, 0.1, 8)
+    for f in (read_tail, state_order, unsupported)
+        @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(f), t, x, nothing)
+    end
+    args = TI.init_expansions(0.0, [1.0, 2.0], 8)
+    @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(overwrite!), args..., nothing)
+    @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(threaded!), args..., nothing)
+    output = TI.NonDenseOutput()
+    cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
+        output, 0.0, 0.1, 100, 8, unsupported)
+    @test cache.parse_eqs === Val(false)
+    sol = taylorinteg!(output, unsupported, 0.1, 0.0, 0.2, 1e-12, cache, nothing)
+    @test last(sol.x) ≈ 0.1 * exp(0.2)
+end
+
+@testset "Jet transport and threaded loops with the default method" begin
+    u, v = variables(JetSpace(order = 2, variables = [:u, :v]))
+    ξ = Taylor1(2)
+    output = TI.NonDenseOutput()
+    for (f, x0, p) in (
+        (pendula!, [0.25 + u, v], 1),
+        (pendula!, [0.25 + ξ, zero(ξ)], 1),
+        (threaded!, [0.25, 0.5], nothing),
+    )
+        cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
+            output, 0.0, x0, 100, 8, f, p)
+        @test cache.parse_eqs === Val(false)
+        sol = taylorinteg!(output, f, x0, 0.0, 0.2, 1e-12, cache, p)
+        ref = taylorinteg(f, x0, 0.0, 0.2, 8, 1e-12, p; parse_eqs = false, dense = false)
+        @test last(sol.t) == 0.2
+        @test sol.t == ref.t
+        @test sol.x == ref.x
+    end
+end
+
+end # module

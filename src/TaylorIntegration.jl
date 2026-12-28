@@ -66,4 +66,6 @@ end
     return nothing
 end
 
+include("taylorize/TaylorizeIR.jl")
+
 end #module

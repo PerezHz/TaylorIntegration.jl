@@ -30,6 +30,17 @@ Modules = [TaylorIntegration]
 Public = false
 ```
 
+### Taylor coefficients from Julia's intermediate representation
+
+```@docs
+TaylorIntegration.TaylorizeIR
+```
+
+```@autodocs
+Modules = [TaylorIntegration.TaylorizeIR]
+Public = false
+```
+
 ## Index
 
 ```@index

@@ -1,14 +1,45 @@
 # This file is part of the TaylorIntegration.jl package; MIT licensed
 
-@inline (j::Jet)(k, n::Int, f::Union{typeof(TS.numtype),typeof(order)}, a::Taylor1) =
-    (f(a), n)
+"""
+    complete(j, a)
 
-# The independent variable and constants are known to all orders. Restore
-# them before each evaluation since an inner call can change them.
-@inline function (j::Jet{T})(k, n::Int, ::Type{Taylor1}, x::Union{Type{T},T},
-        degree::Int) where {T}
+Return `true` if all the Taylor coefficients of `a` are known at order zero.
+For an array, tuple or named tuple of parameters, check each entry.
+"""
+@inline complete(j, a::Taylor1) = a === j.time || any(p -> first(p) === a, j.complete)
+@inline complete(j, params::Union{Tuple,NamedTuple,AbstractArray}) =
+    all(x -> complete(j, x), params)
+@inline complete(j, x) = isbits(x)
+
+"""
+    j(k, n, numtype, a)
+    j(k, n, order, a)
+
+Return the type of the coefficients or the order of `a` and leave `n` unchanged.
+"""
+@inline function (j::Jet)(k, n::Int, f::Union{typeof(TS.numtype),typeof(order)}, a::Taylor1)
+    # The default method of jetcoeffs! truncates the dependent variables
+    # at order k. The temporary expansions keep their full order.
+    if f === order && !complete(j, a)
+        throw(ArgumentError("Use the order of the independent variable"))
+    end
+    return f(a), n
+end
+
+"""
+    j(k, n, Taylor1, T, degree)
+    j(k, n, Taylor1, x, degree)
+    j(k, n, Taylor1, degree)
+
+Construct the independent variable of type `Taylor1{T}` or the constant
+Taylor expansion of `x`. As in TaylorSeries, the default type is `Float64`.
+"""
+@inline function (j::Jet{T})(
+    k, n::Int, ::Type{Taylor1}, x::Union{Type{T},T}, degree::Int,
+) where {T}
     degree == j.degree || throw(DimensionMismatch("Inconsistent Taylor orders"))
     c = temporary!(j, k, n+1)
+    # A call to jetcoeffs! may have changed the initial conditions.
     TS.zero!(c)
     if x isa Type
         degree > 0 && (c[1] = one(T))
@@ -22,15 +53,15 @@ end
 @inline (j::Jet{Float64})(k, n::Int, ::Type{Taylor1}, degree::Int) =
     j(k, n, Taylor1, Float64, degree)
 
-@inline complete(j, a::Taylor1) = a === j.time || any(x -> first(x) === a, j.complete)
-@inline complete(j, params::Union{Tuple,NamedTuple,AbstractArray}) =
-    all(x -> complete(j, x), params)
-@inline complete(j, x) = isbitstype(typeof(x))
+"""
+    j(k, n, collect, g)
 
-# Evaluate the body of a vector comprehension with the same rules as
-# a loop. Each iteration keeps its own expansion between orders.
-@inline function (j::Jet{T})(k, n::Int, ::typeof(collect),
-        g::Base.Generator{<:AbstractVector}) where {T}
+Evaluate a vector comprehension of Taylor expansions. As in a `for`
+loop, each iteration uses its own temporary expansions.
+"""
+@inline function (j::Jet{T})(
+    k, n::Int, ::typeof(collect), g::Base.Generator{<:AbstractVector},
+) where {T}
     Base.promote_op(g.f, eltype(g.iter)) === Taylor1{T} || return (collect(g), n)
     a = workspace!(j, k, (length(g.iter),))
     for (i, x) in enumerate(g.iter)
@@ -39,21 +70,31 @@ end
     return (; workspace = a, n)
 end
 
-# The inner problem must have its own initial conditions and work arrays.
-# Its solution is computed in full at the beginning of each outer step.
-function (j::Jet{T})(k, n::Int, ::typeof(TI.jetcoeffs!), f::Val, t::Taylor1{T},
-        x::Vector{Taylor1{T}}, dx::Vector{Taylor1{T}}, params, rv) where {T}
+"""
+    j(k, n, jetcoeffs!, Val(f!), t, x, dx, params, rv)
+
+Compute the Taylor expansion of the solution of a second system of ODEs
+at the beginning of each step. The initial conditions `x`, derivatives
+`dx` and auxiliary variables `rv` must be independent of those of the
+original system.
+"""
+function (j::Jet{T})(
+    k, n::Int, ::typeof(TI.jetcoeffs!), f::Val, t::Taylor1{T},
+    x::Vector{Taylor1{T}}, dx::Vector{Taylor1{T}}, params, rv,
+) where {T}
     if iszero(k)
         complete(j, t) || throw(ArgumentError("The inner time must be known to all orders"))
-        complete(j, params) || throw(ArgumentError("The inner parameters must be known to all orders"))
+        complete(j, params) ||
+            throw(ArgumentError("The inner parameters must be known to all orders"))
+        rv === j && throw(ArgumentError("The two systems must have distinct caches"))
         length(x) == length(dx) || throw(DimensionMismatch("Inconsistent inner arrays"))
         x === dx && throw(ArgumentError("The inner arrays must be distinct"))
         for a in (x, dx)
             a in j.owned || throw(ArgumentError("Expected a temporary array"))
-            # Only a fresh constructor result can be used as an initial
-            # condition. Mark it as used to exclude aliases in either array.
+            # Only a newly constructed expansion may be used. Mark it as
+            # used to exclude repeated entries in either x or dx.
             for c in a
-                i = findfirst(x -> first(x) === c, j.complete)
+                i = findfirst(p -> first(p) === c, j.complete)
                 if c === t || isnothing(i) || !last(j.complete[i])
                     throw(ArgumentError("Expected independent Taylor expansions"))
                 end
@@ -62,8 +103,8 @@ function (j::Jet{T})(k, n::Int, ::typeof(TI.jetcoeffs!), f::Val, t::Taylor1{T},
         end
         TI.jetcoeffs!(f, t, x, dx, params, rv)
     end
-    # An expression before this call must see the initial conditions.
-    # Restore the inner solution here, preserving references to its entries.
+    # Expressions preceding this call must see the initial conditions.
+    # Restore the solution here without replacing the entries of x and dx.
     for a in (x, dx), c in a
         n += 1
         saved = temporary!(j, k, n)
@@ -77,10 +118,16 @@ function (j::Jet{T})(k, n::Int, ::typeof(TI.jetcoeffs!), f::Val, t::Taylor1{T},
     return nothing, n
 end
 
-# A nonzero shift uses all coefficients of the inner solution, even for
-# the constant term. Use the same Horner recurrence as TaylorSeries.
-function (j::Jet{T})(k, n::Int, ::typeof(TS.evaluate), x::Vector{Taylor1{T}},
-        shift::Taylor1{T}) where {T}
+"""
+    j(k, n, evaluate, x, shift)
+
+Evaluate the Taylor expansions in `x` at `shift` once per step. If the
+constant term of `shift` is nonzero, even the constant term of the result
+can depend on all the coefficients of `x`.
+"""
+function (j::Jet{T})(
+    k, n::Int, ::typeof(TS.evaluate), x::Vector{Taylor1{T}}, shift::Taylor1{T},
+) where {T}
     y = workspace!(j, k, size(x))
     if iszero(k)
         complete(j, shift) && complete(j, x) ||

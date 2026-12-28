@@ -2,7 +2,7 @@
 
 using TaylorIntegration
 const TI = TaylorIntegration
-include("TaylorizeIR.jl")
+import TaylorIntegration: TaylorizeIR
 
 # Expand the same equations with each of the two macros.
 module Parsed

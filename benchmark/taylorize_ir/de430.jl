@@ -2,7 +2,7 @@
 
 using BenchmarkTools, Printf, TaylorIntegration
 const TI = TaylorIntegration
-include("TaylorizeIR.jl")
+import TaylorIntegration: TaylorizeIR
 include("de430_model.jl")
 
 module Previous
@@ -36,6 +36,7 @@ function measure_de430(label, f::F, q, p, degree, reference, solution, setup) wh
     cache = setup.value
     parsed = cache.parse_eqs === Val(true)
     label === :previous || @assert parsed
+    label === :ir && @assert cache.rv isa TaylorizeIR.Jet
     t, x, dx = TI.init_expansions(0.0, q, degree)
     TI.__jetcoeffs!(cache.parse_eqs, f, t, x, dx, similar(x), p, cache.rv)
     err = 0.0
