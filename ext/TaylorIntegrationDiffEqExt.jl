@@ -179,14 +179,10 @@ end
 
 function ODEqCore.perform_step!(integrator, cache::TaylorMethodCache)
     (; t, dt, u, f, p) = integrator
-    (; k, tT, uT, duT, uauxT, parse_eqs, rv) = cache
+    (; k, tT, uT, duT) = cache
     evaluate!(uT, dt, u)
     TaylorIntegration._update_time!(tT, t + dt)
-    for i in eachindex(u)
-        @inbounds TaylorIntegration._update_state!(uT[i], u[i])
-        @inbounds TaylorSeries.zero!(duT[i], 0)
-    end
-    TaylorIntegration.__jetcoeffs!(parse_eqs, f, tT, uT, duT, uauxT, p, rv)
+    update_jetcoeffs_cache!(u, f, p, cache)
     k = constant_term.(duT) # For the interpolation, needs k at the updated point
     integrator.stats.nf += 1
 end
@@ -276,12 +272,13 @@ function DiffEqBase.solve(
     integrator.sol
 end
 
-# used in continuous callbacks and related methods to update Taylor expansions cache
+# Update the Taylor expansions after a step or a continuous callback.
 function update_jetcoeffs_cache!(u, f, p, cache::TaylorMethodCache)
     (; tT, uT, duT, uauxT, parse_eqs, rv) = cache
-    @inbounds for i in eachindex(u)
+    # The equations overwrite duT and may assign uT[i] or tT directly to duT[i].
+    # Clearing duT would then change the state or the independent variable.
+    for i in eachindex(u)
         @inbounds TaylorIntegration._update_state!(uT[i], u[i])
-        @inbounds TaylorSeries.zero!(duT[i], 0)
     end
     TaylorIntegration.__jetcoeffs!(parse_eqs, f, tT, uT, duT, uauxT, p, rv)
     return nothing
