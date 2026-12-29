@@ -67,7 +67,7 @@ jobs:
       - uses: julia-actions/setup-julia@v2
         with:
           version: ${{ inputs.julia-version || '1' }}
-      - uses: julia-actions/cache@v2
+      - uses: julia-actions/cache@v3
 
       # Both revisions are measured with the benchmark suite of the pull request
       - name: Use the benchmark suite of the pull request for the base
