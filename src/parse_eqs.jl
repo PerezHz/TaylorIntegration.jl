@@ -940,6 +940,24 @@ end
 
 
 
+# Remove this and the corresponding call in _replacecalls! when the minimum
+# version of TaylorSeries includes JuliaDiff/TaylorSeries.jl#454.
+"""
+    _addsub!(op, v, a, b, k)
+
+Compute the coefficient of order `k` of the sum or difference of `a` and
+`b` using `TaylorSeries.add!` or `TaylorSeries.subst!`. For jet transport
+with `Taylor1` initial conditions, a polynomial parameter contributes
+only to the constant term in time.
+"""
+@inline _addsub!(op::F, v, a, b, k) where {F} = op(v, a, b, k)
+
+@inline _addsub!(op::F, v::Taylor1{T}, a::Taylor1{T}, b::T, k) where {F,T<:Taylor1} =
+    iszero(k) ? op(v, a, b, k) : TS.identity!(v, a, k)
+
+@inline _addsub!(op::F, v::Taylor1{T}, a::T, b::Taylor1{T}, k) where {F,T<:Taylor1} =
+    iszero(k) ? op(v, a, b, k) : op(v, b, k)
+
 """
 `_replacecalls!(bkkeep, fnold, newvar)`
 
@@ -1048,6 +1066,9 @@ function _replacecalls!(bkkeep::BookKeeping, fnold::Expr, newvar::Symbol)
 
         # Replacements
         fnexpr, def_fnexpr, aux_fnexpr = TaylorSeries._dict_binary_calls[dcall]
+        if dcall in (:+, :-)
+            fnexpr = :(TaylorIntegration._addsub!($(fnexpr.args...)))
+        end
         fnexpr = subs(
             fnexpr,
             Dict(:_res => newvar, :_arg1 => newarg1, :_arg2 => newarg2, :_k => :ord),

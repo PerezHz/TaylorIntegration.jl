@@ -57,6 +57,27 @@ import Logging: Warn
             @test last(sol.x) ≈ (1 + ξ) * exp(p + s * (1 - cos(1.0)))
         end
 
+        # Addition and subtraction of a polynomial parameter in either order.
+        @taylorize function affine!(dx, x, p, t)
+            dx[1] = x[1] + p
+            dx[2] = p + x[2]
+            dx[3] = x[3] - p
+            dx[4] = p - x[4]
+            return nothing
+        end
+        for m in (2, 16)
+            ξ = Taylor1(m)
+            p = 0.5 + ξ
+            q0 = [1 + 2ξ for _ in 1:4]
+            cache = TI.init_cache(Val(false), 0.0, q0, 100, 16, affine!, p)
+            @test cache.parse_eqs === Val(true)
+            sol = taylorinteg!(Val(false), affine!, q0, 0.0, 1.0, 1e-14, cache, p)
+            @test sol.x[end, 1] ≈ (q0[1] + p) * exp(1.0) - p
+            @test sol.x[end, 2] ≈ sol.x[end, 1]
+            @test sol.x[end, 3] ≈ (q0[3] - p) * exp(1.0) + p
+            @test sol.x[end, 4] ≈ (q0[4] - p) * exp(-1.0) + p
+        end
+
         # The time can also be supplied directly to the parsed methods.
         τ = Taylor1(16)
         x0 = 1 + Taylor1(2)
