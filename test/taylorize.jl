@@ -2732,7 +2732,7 @@ import Logging: Warn
         # Include not recognized functions as they appear
         @test newex1.args[2].args[2] == :(aa = __ralloc.v0[1])
         @test newex1.args[2].args[2] == newex3.args[2].args[2]
-        @test newex1.args[2].args[3] == :(t = TaylorIntegration._jet_time(t, q))
+        @test newex1.args[2].args[3] == :(t = TaylorIntegration.timejet(t, q))
         @test newex2.args[2].args[3] == :(aa = my_simple_function(q, p, t))
         @test newex1.args[2].args[4].args[2].args[2] == :(aa = my_simple_function(q, p, t))
         @test newex1.args[2].args[4].args[2].args[2] == newex3.args[2].args[4].args[2].args[1]

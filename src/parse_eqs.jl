@@ -471,7 +471,7 @@ function _newhead(fn, fnargs)
 
     # The time may be supplied directly, independently of the integration cache.
     for ex in (newfunction, newdeclfunc, newfnfunc)
-        ex.args[2].args[end] = :(__tT = TaylorIntegration._jet_time(__tT, __x))
+        ex.args[2].args[end] = :(__tT = TaylorIntegration.timejet(__tT, __x))
     end
 
     return newfunction, newdeclfunc, newfnfunc

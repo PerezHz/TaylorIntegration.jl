@@ -67,7 +67,7 @@ import Logging: Warn
         @test first(TaylorIntegration.init_expansions(0.0, 1.0, degree)) isa Taylor1{Float64}
         @test first(TaylorIntegration.init_expansions(0.0, [1.0], degree)) isa Taylor1{Float64}
 
-        # The order in time can be zero, independently of the displacement.
+        # The order in time can be zero for any order of the initial perturbation.
         for q0 in (x0, [x0])
             t = first(TaylorIntegration.init_expansions(0.25f0, q0, 0))
             @test order(t) == 0
@@ -213,9 +213,9 @@ import Logging: Warn
         xvTN_0 = evaluate.(xvTN)
         @test norm(exactsol.(tvTN, x0, t0) - xvTN_0, Inf) < 1E-12
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
+            disp = 0.001 * rand() # a small, random perturbation
             x0_disp = x0 + disp
-            dv = map(x -> [disp], tvTN) #a vector of identical displacements
+            dv = map(x -> [disp], tvTN) # a vector of identical perturbations
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 f,
                 x0_disp,
@@ -279,9 +279,9 @@ import Logging: Warn
         yvTN_0 = evaluate.(yvTN)
         @test norm(exactsol_g.(uvTN, y0, u0) - yvTN_0, Inf) < 1E-9
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
+            disp = 0.001 * rand() # a small, random perturbation
             y0_disp = y0 + disp
-            dv = map(x -> [disp], uvTN) #a vector of identical displacements
+            dv = map(x -> [disp], uvTN) # a vector of identical perturbations
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 g,
                 y0_disp,
@@ -349,7 +349,7 @@ import Logging: Warn
         xvT1_0 = evaluate.(xvT1)
         @test norm(exactsol.(tvT1, x0, t0) - xvT1_0, Inf) < 1E-12
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
+            disp = 0.001 * rand() # a small, random perturbation
             x0_disp = x0 + disp
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 f,
@@ -413,7 +413,7 @@ import Logging: Warn
         yvT1_0 = evaluate.(yvT1)
         @test norm(exactsol_g.(uvT1, y0, u0) - yvT1_0, Inf) < 1E-9
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
+            disp = 0.001 * rand() # a small, random perturbation
             y0_disp = y0 + disp
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 g,
@@ -472,7 +472,7 @@ import Logging: Warn
         xvT1_0 = xvT1.x.()
         @test isapprox(xv_analytical, xvT1_0, atol = 1e-10, rtol = 0)
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
+            disp = 0.001 * rand() # a small, random perturbation
             xv_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 f,
                 x0 + disp,
@@ -517,7 +517,7 @@ import Logging: Warn
         yvT1_0 = evaluate.(yvT1.x)
         @test isapprox(yv_analytical, yvT1_0, atol = 1e-10, rtol = 0)
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
+            disp = 0.001 * rand() # a small, random perturbation
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 g,
                 y0 + disp,
@@ -571,8 +571,8 @@ import Logging: Warn
         xvTN_0 = evaluate.(xvTN)
         @test isapprox(xv_analytical, xvTN_0, atol = 1e-10, rtol = 0)
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
-            dv = map(x -> [disp], tv) #a vector of identical displacements
+            disp = 0.001 * rand() # a small, random perturbation
+            dv = map(x -> [disp], tv) # a vector of identical perturbations
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 f,
                 x0 + disp,
@@ -618,8 +618,8 @@ import Logging: Warn
         yvTN_0 = evaluate.(yvTN)
         @test isapprox(yv_analytical, yvTN_0, atol = 1e-10, rtol = 0)
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
-            dv = map(x -> [disp], uv) #a vector of identical displacements
+            disp = 0.001 * rand() # a small, random perturbation
+            dv = map(x -> [disp], uv) # a vector of identical perturbations
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 g,
                 y0 + disp,
@@ -917,7 +917,7 @@ import Logging: Warn
         @test isapprox(xv[1, :], xvTN_0[1, :]) #nominal solution must coincide with jet evaluated at ξ=(0,0) at initial time
         @test isapprox(xv[end, :], xvTN_0[end, :]) #nominal solution must coincide with jet evaluated at ξ=(0,0) at final time
 
-        # a small displacement
+        # a small perturbation
         disp = 0.0001 #works even with 0.001, but we're giving it some margin
 
         #compare the jet solution evaluated at various variation vectors ξ, wrt to full solution, at each time evaluation point

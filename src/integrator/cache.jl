@@ -182,7 +182,7 @@ end
 """
     _time_coefficient(t0, x0)
 
-Return `t0` as a constant polynomial in the displacement for `Taylor1`
+Return `t0` as a constant polynomial in the initial perturbation for `Taylor1`
 initial conditions. Otherwise, return `t0`.
 """
 @inline _time_coefficient(t0, x0) = t0
@@ -195,14 +195,14 @@ initial conditions. Otherwise, return `t0`.
 end
 
 """
-    _jet_time(t0, x0, order)
-    _jet_time(t, x)
+    timejet(t0, x0, degree)
+    timejet(t, x)
 
 Return the Taylor expansion of the independent variable. For jet transport
 with `Taylor1` initial conditions, each coefficient of `t` is a constant
-polynomial in the displacement of the initial conditions.
+polynomial in the initial perturbation.
 """
-@inline function _jet_time(t0, x0, degree)
+@inline function timejet(t0, x0, degree)
     c = _time_coefficient(t0, x0)
     # Each coefficient must have its own storage.
     coeffs = TS.FixedSizeVectorDefault{typeof(c)}(undef, degree + 1)
@@ -215,22 +215,22 @@ polynomial in the displacement of the initial conditions.
 end
 
 # A direct call to jetcoeffs! may supply higher order terms in t.
-@inline _jet_time(t, x) = t
+@inline timejet(t, x) = t
 
-@inline function _jet_time(t::Taylor1{<:Real}, x::Taylor1{<:Taylor1})
+@inline function timejet(t::Taylor1{<:Real}, x::Taylor1{<:Taylor1})
     time = Taylor1(map(c -> _time_coefficient(c, x[0]), t.coeffs))
-    return _jet_time(time, x)
+    return timejet(time, x)
 end
 
-@inline function _jet_time(t::Taylor1{<:Taylor1}, x::Taylor1{<:Taylor1})
+@inline function timejet(t::Taylor1{<:Taylor1}, x::Taylor1{<:Taylor1})
     m = order(t[0])
     all(c -> order(c) == m, t.coeffs) && all(c -> order(c) == m, x.coeffs) ||
         throw(DimensionMismatch("Inconsistent orders of the Taylor1 coefficients"))
     return t
 end
 
-@inline function _jet_time(t, x::AbstractArray{<:Taylor1{<:Taylor1}})
-    time = _jet_time(t, first(x))
+@inline function timejet(t, x::AbstractArray{<:Taylor1{<:Taylor1}})
+    time = timejet(t, first(x))
     m = order(time[0])
     for a in Iterators.drop(x, 1)
         all(c -> order(c) == m, a.coeffs) ||
@@ -243,14 +243,14 @@ end
 
 # Inlining this method introduces extra allocations in the scalar taylorinteg.
 @noinline function init_expansions(t0::T, x0::U, order::Int) where {T,U}
-    t = _jet_time(t0, x0, order)
+    t = timejet(t0, x0, order)
     x = Taylor1(x0, order)
     return t, x
 end
 
 function init_expansions(t0::T, q0::Vector{U}, order::Int) where {T,U}
     dof = length(q0)
-    t = _jet_time(t0, q0, order)
+    t = timejet(t0, q0, order)
     x = Array{Taylor1{U}}(undef, dof)
     dx = Array{Taylor1{U}}(undef, dof)
     init_expansions!(x, dx, q0, order)
@@ -518,7 +518,7 @@ Update the constant term of the independent variable.
     _update_state!(x, x0)
 
 Update the constant term of `x`. For `Taylor1` initial conditions, reuse
-the coefficients of the polynomial in the displacement.
+the coefficients of the polynomial in the initial perturbation.
 """
 @inline _update_state!(x, x0) = (x[0] = x0)
 

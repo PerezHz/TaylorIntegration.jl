@@ -1,12 +1,21 @@
 # This file is part of the TaylorIntegration.jl package; MIT licensed
 
-# Equations written for a time with real coefficients may already account
-# for the displacement. Prefer the nested time whenever the method accepts it.
-@inline _rhs_time(t, f, args...) = t
+"""
+    rhs_time(t, f, args...)
 
-@inline function _rhs_time(t::Taylor1{Taylor1{T}}, f::F, args::Vararg{Any,N}) where {T<:Real,F,N}
+Return the Taylor expansion of the independent variable used to evaluate
+the RHS of the ODE, `f(args..., t)`.
+
+Return `t` if `f(args..., t)` is applicable. For `Taylor1` initial conditions,
+if `f` requires a time with real coefficients, return the Taylor expansion
+obtained by setting the initial perturbation to zero and issue a warning.
+This is done only if `t` is independent of the initial perturbation.
+"""
+@inline rhs_time(t, f, args...) = t
+
+@inline function rhs_time(t::Taylor1{Taylor1{T}}, f::F, args::Vararg{Any,N}) where {T<:Real,F,N}
     applicable(f, args..., t) && return t
-    # A time supplied to jetcoeffs! may depend on the displacement.
+    # A time supplied to jetcoeffs! may depend on the initial perturbation.
     all(c -> all(iszero, Iterators.drop(c.coeffs, 1)), t.coeffs) || return t
     time = Taylor1(map(constant_term, t.coeffs))
     applicable(f, args..., time) || return t
@@ -44,7 +53,7 @@ function jetcoeffs!(
     x::Taylor1{U},
     params,
 ) where {T<:Union{Real,Taylor1},U<:Number}
-    time = _rhs_time(_jet_time(t, x), eqsdiff, x, params)
+    time = rhs_time(timejet(t, x), eqsdiff, x, params)
     xorder = order(x)
     for ord = 0:xorder-1
         ordnext = ord + 1
@@ -91,7 +100,7 @@ function jetcoeffs!(
     xaux::AbstractArray{Taylor1{U},N},
     params,
 ) where {T<:Union{Real,Taylor1},U<:Number,N}
-    time = _rhs_time(_jet_time(t, x), eqsdiff!, dx, xaux, params)
+    time = rhs_time(timejet(t, x), eqsdiff!, dx, xaux, params)
     xorder = order(x[1])
     for ord = 0:xorder-1
         ordnext = ord + 1

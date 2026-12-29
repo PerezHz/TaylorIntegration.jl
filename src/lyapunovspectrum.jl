@@ -79,7 +79,7 @@ end
 stabilitymatrix!(eqsdiff!, t, x, δx, dδx, jac, dvars, params) =
     stabilitymatrix!(eqsdiff!, t, x, δx, dδx, jac, dvars, params, nothing)
 
-# For jet transport expand the length of the vector in the displacement.
+# For jet transport expand the length of the vector in the initial perturbation.
 # norm(v) would instead take the norm of all its Taylor coefficients.
 _variation_norm(v) = norm(v)
 _variation_norm(v::AbstractVector{<:Taylor1}) = sqrt(real(dot(v, v)))

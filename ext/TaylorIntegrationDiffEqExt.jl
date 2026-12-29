@@ -80,7 +80,7 @@ function ODEqCore.alg_cache(
     ::ODEqCore.DEVerbosity
 )
     order = alg.order
-    tT = TaylorIntegration._jet_time(t, u, order)
+    tT = TaylorIntegration.timejet(t, u, order)
     uT = Taylor1.(u, order)
     duT = zero.(Taylor1.(u, order))
     uauxT = similar(uT)
