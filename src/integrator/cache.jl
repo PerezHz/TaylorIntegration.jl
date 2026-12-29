@@ -380,6 +380,12 @@ function init_cache(
     )
 end
 
+# The identity matrix for the variational equations must have the same
+# polynomial order as the initial conditions.
+function _initial_variations(q0)
+    return [i == j ? one(q0[i]) : zero(q0[i]) for i in eachindex(q0), j in eachindex(q0)]
+end
+
 function init_cache_lyap(
     t0::T,
     q0::Vector{U},
@@ -391,9 +397,9 @@ function init_cache_lyap(
 ) where {U,T}
     # Initialize the vector of Taylor1 expansions
     dof = length(q0)
-    jt = Matrix{U}(I, dof, dof)
+    jt = _initial_variations(q0)
     x0 = similar(q0, dof + dof * dof)
-    x0[1:dof] .= q0
+    _copy_state!(x0, q0)
     @views x0[dof+1:end] .= jt[:]
     t, x, dx = init_expansions(t0, x0, order)
     # Determine if specialized jetcoeffs! method exists
@@ -443,9 +449,9 @@ function init_cache_lyap(
     # Initialize the vector of Taylor1 expansions
     t0 = trange[1]
     dof = length(q0)
-    jt = Matrix{U}(I, dof, dof)
+    jt = _initial_variations(q0)
     x0 = similar(q0, dof + dof * dof)
-    x0[1:dof] .= q0
+    _copy_state!(x0, q0)
     @views x0[dof+1:end] .= jt[:]
     t, x, dx = init_expansions(t0, x0, order)
     # Determine if specialized jetcoeffs! method exists
@@ -461,7 +467,7 @@ function init_cache_lyap(
         nothing,
         Array{Taylor1{U}}(undef, nx0),
         x0,
-        similar(q0),
+        zero.(q0),
         Array{U}(undef, dof, nn),
         similar(q0),
         Array{TaylorN{Taylor1{U}}}(undef, dof),

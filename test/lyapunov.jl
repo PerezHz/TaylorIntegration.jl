@@ -42,6 +42,30 @@ import Logging: Warn
         nothing
     end
 
+    @testset "Taylor1 jet transport with the variational equations" begin
+        function quadratic!(dx, x, p, t)
+            dx[1] = t * x[1]^2
+            return nothing
+        end
+        function quadratic_jac!(jac, x, p, t)
+            jac[1, 1] = 2t * x[1]
+            return nothing
+        end
+        for m in (0, 2), times in ((0.0, 0.2), (0.0:0.05:0.2,), (0.0:-0.05:-0.2,))
+            q0 = [1 + Taylor1(m)]
+            sol = lyap_taylorinteg(quadratic!, q0, times..., 16, 1e-14, nothing,
+                                   quadratic_jac!; maxstepsize = 0.08)
+            @test q0 == [1 + Taylor1(m)]
+            @test sol.x[1, 1] == q0[1]
+            for i in 2:length(sol.t)
+                t = sol.t[i]
+                den = 1 - q0[1] * t^2 / 2
+                @test sol.x[i, 1] ≈ q0[1] / den
+                @test sol.λ[i, 1] ≈ -2log(den) / t
+            end
+        end
+    end
+
     @testset "Test `stabilitymatrix!`" begin
         t0 = rand() #the initial time
         xi = variables!("δ", order = 1, numvars = 3, nowarn = true)
