@@ -6,7 +6,7 @@ Base.@deprecate(
     taylorstep!(
         parse_eqs::Val,
         f::F,
-        t::Taylor1{<:Union{T,Taylor1}},
+        t::Taylor1,
         x::Taylor1{U},
         abstol::T,
         params,
@@ -22,7 +22,7 @@ Base.@deprecate(
     taylorstep!(
         parse_eqs::Val,
         f!::F,
-        t::Taylor1{<:Union{T,Taylor1}},
+        t::Taylor1,
         x::Vector{Taylor1{U}},
         dx::Vector{Taylor1{U}},
         xaux::Vector{Taylor1{U}},
