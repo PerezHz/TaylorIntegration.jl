@@ -418,8 +418,8 @@ end
     @test length(j.tmp) == 6  # sine, cosine and negation per pendulum
     derivative_event(dx, x, p, t) = (true, dx[1])
     for g in (Derived.pendulum_event, derivative_event), times in ((0.0, 10.0), (10.0, 0.0), (0.0:0.25:10.0,))
-        sol = taylorinteg(f, q, times..., 20, 1e-16, p; g)
-        ref = taylorinteg(f, q, times..., 20, 1e-16, p; g, parse_eqs = false)
+        sol = taylorinteg(f, g, q, times..., 20, 1e-16, p)
+        ref = taylorinteg(f, g, q, times..., 20, 1e-16, p; parse_eqs = false)
         @test !isempty(sol.tevents)
         for field in (:t, :x, :p, :tevents, :xevents, :gresids)
             @test isequal(getproperty(sol, field), getproperty(ref, field))

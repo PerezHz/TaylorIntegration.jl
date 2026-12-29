@@ -42,20 +42,11 @@ order_zero_only(f) = false
 """
     is_coefficient(j, a)
 
-Return `true` if `a` is a Taylor polynomial independent of time. In jet
-transport with `Taylor1`, the independent variable and the temporary
-expansions in time may have the same type and order as a parameter.
-A threaded loop can also use the expansions of its enclosing function.
+Return `true` if `a` is a polynomial in the initial perturbation.
+The expansion of the time has type `Taylor1{T}` when the
+coefficients of the dependent variables have type `T <: Taylor1`.
 """
-@inline function is_coefficient(j::Jet{T}, a) where {T}
-    a isa TaylorN && return true
-    T <: Taylor1 && a isa T || return false
-    while !isnothing(j)
-        (a === j.time || any(x -> x === a, j.times)) && return false
-        j = j.parent
-    end
-    return true
-end
+@inline is_coefficient(::Jet{T}, a) where {T} = a isa TaylorN || (T <: Taylor1 && a isa T)
 
 """
     expansion!(j, k, n, a, coefficient = is_coefficient(j, a))
@@ -74,12 +65,7 @@ constant with respect to time.
         TS.identity!(c, a, k)
     elseif a isa Taylor1
         check_order(j, a, k)
-        if T <: Taylor1
-            TS.zero!(c, k)
-            TS.constant_term!(c[k], convert(TS.numtype(c[k]), a[k]))
-        else
-            TS.identity!(c, a, k)
-        end
+        TS.identity!(c, a, k)
     elseif T <: TS.AbstractSeries
         TS.zero!(c, k)
         iszero(k) && TS.constant_term!(c[0], convert(TS.numtype(c[0]), a))
@@ -126,22 +112,14 @@ for op in (:+, :-, :*, :/)
             throw(DomainError(b, "Division requires a nonzero constant term"))
         end
         ca, cb = is_coefficient(j, a), is_coefficient(j, b)
-        if T <: Taylor1
-            # A function of polynomial parameters is independent of time.
-            if (ca || a isa TS.NumberNotSeries) && (cb || b isa TS.NumberNotSeries)
-                return polynomial!(j, k, n, $rule, a, b)
-            end
-            # In t + p both operands can have type T, yet the result
-            # depends on both the time and the polynomial parameter.
-            mixed = a isa Taylor1 && b isa Taylor1 && (ca || cb)
-            U = mixed || a isa Taylor1{T} || b isa Taylor1{T} ? T : S
-        else
-            U = a isa Union{Taylor1{T},T,Complex} || b isa Union{Taylor1{T},T,Complex} ? T : S
+        # A function of polynomial parameters is independent of time.
+        if T <: Taylor1 && (ca || a isa TS.NumberNotSeries) && (cb || b isa TS.NumberNotSeries)
+            return polynomial!(j, k, n, $rule, a, b)
         end
-        if U === T && T !== S
-            # For nested Taylor1 and for division use the same type of
-            # coefficients in both Taylor expansions.
-            convert_time = T <: Taylor1 || $op === (/)
+        U = a isa Union{Taylor1{T},T,Complex} || b isa Union{Taylor1{T},T,Complex} ? T : S
+        if U === T
+            # Division requires the same type of coefficients in both expansions.
+            convert_time = T !== S && $op === (/)
             if ca || (convert_time && a isa Taylor1{S})
                 a, n = expansion!(j, k, n, a, ca)
             end
@@ -300,12 +278,12 @@ end
 Use the expansion of `atan(y/x)` when the constant term of `x` is nonzero.
 As in TaylorSeries, the quadrant affects only the constant term.
 """
-@inline function (j::Jet)(k, n::Int, ::typeof(atan), y::Taylor1{T}, x::Taylor1{T}) where {T}
+@inline function (j::Jet)(k, n::Int, ::typeof(atan), y::Taylor1, x::Taylor1)
     q, m = j(k, n, /, y, x)
     c, m = j(k, m, atan, q)
     if iszero(k)
-        if c[0] isa Taylor1 && T <: Real
-            TS.constant_term!(c[0], atan(y[0], x[0]))
+        if c[0] isa Taylor1
+            TS.constant_term!(c[0], atan(TS.constant_term(y[0]), TS.constant_term(x[0])))
         else
             c[0] = atan(y[0], x[0])
         end

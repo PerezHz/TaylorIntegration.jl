@@ -374,14 +374,13 @@ Some considerations when using this version of the macro follow.
   polynomials. This order can differ from the order of the integration.
   For `TaylorN` polynomials use the same variables as well. The macro
   also works with real coefficients such as `Taylor1S` from NEOs.jl.
-- With `Taylor1` initial conditions, a polynomial parameter `p` and the
-  time `t` can have the same type and order. In `sin(p) * x[1]` all the
-  coefficients of `sin(p)` are computed at order zero. In `sin(t) * x[1]`
-  the coefficients of `sin(t)` are computed at successive orders in time.
-  For the latter equation with initial condition `1 + ξ` at `t = 0`, we can
-  check the solution against `(1 + ξ) * exp(1 - cos(t))` at real values of
-  `t`. With `parse_eqs = false`, TaylorSeries treats the factor `sin(t)`
-  in this product as a polynomial in `ξ` independent of time.
+- With `Taylor1` initial conditions, each coefficient of the time `t` is
+  a constant polynomial in the initial perturbation, as in the default method
+  of [`TaylorIntegration.jetcoeffs!`](@ref). Use `t::Taylor1` or omit the
+  type declaration for `t` in the equations of motion. In `sin(t) * x[1]` the
+  coefficients of `sin(t)` are computed at successive orders in time.
+  For a polynomial parameter `p` in `sin(p) * x[1]`, all the coefficients
+  of `sin(p)` are computed at order zero.
 - At each step the equations must perform the same operations on the same
   variables at every order. A condition may depend on a parameter or on
   `constant_term(x[i])`. The number of iterations of a loop may change

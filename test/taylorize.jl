@@ -24,7 +24,7 @@ end
 # with the solution obtained without parsing the equations.
 function check_taylorize(f, x0, p = nothing; reference = f, ir = use_ir)
     TI = TaylorIntegration
-    output = TI.NonDenseOutput()
+    output = Val(false)
     cache = @test_logs min_level = Warn TI.init_cache(output, 0.0, x0, 100, 16, f, p)
     @test cache.parse_eqs === Val(true)
     @test cache.rv isa (ir ? TI.TaylorizeIR.Jet : TI.RetAlloc)
@@ -96,6 +96,7 @@ end
             for (rhs, q0) in ((modulated, x0), (modulated!, [x0]))
                 cache = TI.init_cache(Val(false), 0.0, q0, 100, 16, rhs)
                 @test cache.parse_eqs === Val(true)
+                @test cache.rv isa (use_ir ? TI.TaylorizeIR.Jet : TI.RetAlloc)
                 sol = taylorinteg!(Val(false), rhs, q0, 0.0, 1.0, 1e-14, cache, nothing)
                 @test last(sol.x) ≈ exp(1 - cos(1.0)) * x0
             end
@@ -112,6 +113,7 @@ end
         for (rhs, q0, s) in ((shifted, 1 + ξ, 1), (shifted!, [1 + ξ], -1))
             cache = TI.init_cache(Val(false), 0.0, q0, 100, 16, rhs, p)
             @test cache.parse_eqs === Val(true)
+            @test cache.rv isa (use_ir ? TI.TaylorizeIR.Jet : TI.RetAlloc)
             sol = taylorinteg!(Val(false), rhs, q0, 0.0, 1.0, 1e-14, cache, p)
             @test last(sol.x) ≈ (1 + ξ) * exp(p + s * (1 - cos(1.0)))
         end
@@ -145,6 +147,14 @@ end
         TI.jetcoeffs!(Val(modulated), τ, x, nothing, rv)
         h = exp(1 - cos(τ))
         @test all(k -> x[k] ≈ h[k] * x0, 0:16)
+
+        # Reuse the same auxiliary variables with either expansion of the time.
+        t, q, dq = TI.init_expansions(0.0, [x0], 16)
+        rv = TI._allocate_jetcoeffs!(Val(modulated!), τ, q, dq, nothing)
+        for time in (t, τ)
+            TI.jetcoeffs!(Val(modulated!), time, q, dq, nothing, rv)
+            @test q[1] ≈ x
+        end
     end
 
     # Scalar integration

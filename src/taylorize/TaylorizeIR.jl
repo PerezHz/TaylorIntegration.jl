@@ -297,14 +297,11 @@ the arguments are known, Julia provides an intermediate representation
 (IR) of the equations of motion. The calls in these equations, including
 those in other functions, are used to compute the Taylor coefficients.
 
-The coefficients of the time are real and those of the dependent
-variables can be real or complex. For jet transport use Taylor1 or
-TaylorN polynomials of the same order and in the same variables.
-With Taylor1 initial conditions, the macro distinguishes expansions
-in time from polynomial parameters of the same type. In this case a
-product such as `sin(t) * x[1]` can give a different result with
-`parse_eqs = false`. See [Calling other functions from the equations
-of motion](@ref taylorize_ir).
+The dependent variables can be real or complex. For jet transport use
+Taylor1 or TaylorN polynomials of the same order and in the same variables.
+With Taylor1 initial conditions the coefficients of the time are constant
+polynomials in the initial perturbation, as in the default method of `jetcoeffs!`.
+See [Calling other functions from the equations of motion](@ref taylorize_ir).
 """
 macro taylorize(ex)
     ex isa Expr && ex.head in (:function, :(=)) ||
@@ -334,13 +331,15 @@ macro taylorize(ex)
     return quote
         $(esc(ex))
         function TI._allocate_jetcoeffs!(::Val{$f}, t::Taylor1{S}, $(args...),
-                params) where {S<:Real,T<:Number,$(dims...)}
-            return allocate($f, t, $(vars...), params)
+                params) where {S<:Union{Real,Taylor1},T<:Number,$(dims...)}
+            time = TI.timejet(t, x)
+            return allocate($f, time, $(vars...), params)
         end
         function TI.jetcoeffs!(::Val{$f}, t::Taylor1{S}, $(args...), params::P,
-                rv::Jet{T,S,$dim}) where {S<:Real,T<:Number,$(dims...),P}
+                rv::Jet{T,R,$dim}) where {S<:Union{Real,Taylor1},T<:Number,$(dims...),P,R}
+            time = TI.timejet(t, x)
             return with_workers(rv) do
-                coefficients!($f, t, $(vars...), params, rv)
+                coefficients!($f, time, $(vars...), params, rv)
             end
         end
     end

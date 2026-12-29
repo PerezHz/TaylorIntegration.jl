@@ -15,11 +15,9 @@ function check_coefficients(
 ) where {F,P}
     args = TI.init_expansions(t0, x0, degree)
     ref = TI.init_expansions(t0, x0, degree)
-    if isnothing(rv)
-        rv = TI._allocate_jetcoeffs!(Val(f), args..., p)
-    end
-    @test rv isa TI.TaylorizeIR.Jet
-    TI.jetcoeffs!(Val(f), args..., p, rv)
+    cache = isnothing(rv) ? TI._allocate_jetcoeffs!(Val(f), args..., p) : rv
+    @test cache isa TI.TaylorizeIR.Jet
+    TI.jetcoeffs!(Val(f), args..., p, cache)
     if x0 isa AbstractVector
         TI.jetcoeffs!(f, ref..., similar(ref[2]), p)
         for i in eachindex(x0)
@@ -32,9 +30,9 @@ function check_coefficients(
     end
     # Threads.@threads allocates tasks on each call.
     if !threaded
-        @test (@allocated TI.jetcoeffs!(Val(f), args..., p, rv)) == 0
+        @test (@allocated TI.jetcoeffs!(Val(f), args..., p, cache)) == 0
     end
-    return rv
+    return cache
 end
 
 @taylorize riccati(x::Taylor1{T}, p::T, t::Taylor1{T}) where {T} = p - x^2
@@ -89,8 +87,8 @@ end
     g(dx, x, p, t) = (true, dx[1])
     x0 = [0.6, 1.2, 0.1, -0.5]
     for times in ((0.0, 10.0), (0.0:0.25:10.0,))
-        sol = taylorinteg(pendula!, x0, times..., 20, 1e-16, 2; g)
-        ref = taylorinteg(pendula!, x0, times..., 20, 1e-16, 2; g, parse_eqs = false)
+        sol = taylorinteg(pendula!, g, x0, times..., 20, 1e-16, 2)
+        ref = taylorinteg(pendula!, g, x0, times..., 20, 1e-16, 2; parse_eqs = false)
         @test sol.t ≈ ref.t
         @test sol.x ≈ ref.x
         @test !isempty(sol.tevents)
@@ -239,7 +237,7 @@ end
     check_coefficients(phases!, x0, nothing, 12)
     check_coefficients(slices!, x0, nothing, 12)
     check_coefficients(coupled!, x0, 2, 12)
-    output = TI.NonDenseOutput()
+    output = Val(false)
     cache = TI.init_cache(output, 0.0, x0, 100, 12, coupled!, 1)
     @test cache.parse_eqs === Val(true)
     # Change the length of the temporary arrays between integrations.
@@ -566,7 +564,7 @@ end
 end
 
 @testset "Threaded loops" begin
-    output = TI.NonDenseOutput()
+    output = Val(false)
     u, v = variables(JetSpace(order = 2, variables = [:u, :v]))
     for x0 in ([0.25, 0.5], [0.25 + u, 0.5 + v])
         cache = @test_logs TI.init_cache(output, 0.0, x0, 100, 12, threaded!, 0.25)
@@ -616,7 +614,7 @@ end
     end
     args = TI.init_expansions(0.0, [1.0, 2.0], 8)
     @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(overwrite!), args..., nothing)
-    output = TI.NonDenseOutput()
+    output = Val(false)
     cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
         output, 0.0, 0.1, 100, 8, unsupported)
     @test cache.parse_eqs === Val(false)
@@ -668,7 +666,7 @@ end
     u, v = variables(sp)
     x0 = 0.5 + u
     q0 = [1.3 + u, v]
-    output = TI.NonDenseOutput()
+    output = Val(false)
     check_coefficients(linear!, [x0], 0.5 + v, 12; t0 = 0.0)
     check_coefficients(phases!, q0, nothing, 12; t0 = 0.25)
     check_coefficients(mixed, x0, 2, 12; t0 = 0.25)
@@ -758,7 +756,7 @@ end
 end
 
 @taylorize parameter_rate(x, p, t) = sin(p + 1) * x
-@taylorize linear_rate(x, p, t::Taylor1{<:Real}) = (t + p) * x
+@taylorize linear_rate(x, p, t::Taylor1) = (t + p) * x
 
 @testset "Jet transport with Taylor1" begin
     ξ = Taylor1(2)
@@ -778,10 +776,8 @@ end
     x[1].coeffs[3] = Taylor1(3)
     @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), t, x, dx, 1, rv)
 
-    # The time and a polynomial parameter may have the same type and order.
-    # In the product sin(t) * x[1], TaylorSeries treats sin(t) as a
-    # coefficient of x[1]. Compare with the exact solution instead.
-    output = TI.NonDenseOutput()
+    # The order of the initial perturbation can coincide with the order in time.
+    output = Val(false)
     for m in (2, 8)
         ξ = Taylor1(m)
         x0 = [1 + ξ]
@@ -789,9 +785,10 @@ end
         @test cache.parse_eqs === Val(true)
         rv = cache.rv
         for t0 in (0.0, 0.25)
+            check_coefficients(modulated!, x0, nothing, 8; t0, rv)
             t, x, dx = TI.init_expansions(t0, x0, 8)
             TI.jetcoeffs!(Val(modulated!), t, x, dx, nothing, rv)
-            h = exp(cos(t0) - cos(t))
+            h = exp(cos(t0) - cos(t0 + Taylor1(8)))
             @test all(k -> x[1][k] ≈ h[k] * x0[1], 0:8)
             @test (@allocated TI.jetcoeffs!(Val(modulated!), t, x, dx, nothing, rv)) == 0
             sol = taylorinteg!(output, modulated!, x0, t0, 1.0, 1e-14, cache, nothing)
@@ -800,6 +797,7 @@ end
 
         # A function of a parameter is still independent of time.
         check_coefficients(parameter_rate, x0[1], ξ, 8; t0 = 0.0)
+        check_coefficients(linear_rate, x0[1], ξ, 8; t0 = 0.0)
         t, y = TI.init_expansions(0.0, x0[1], 8)
         rv = TI._allocate_jetcoeffs!(Val(linear_rate), t, y, ξ)
         TI.jetcoeffs!(Val(linear_rate), t, y, ξ, rv)
@@ -839,7 +837,7 @@ end
     end
 
     @testset "Threaded loops with the default method" begin
-        output = TI.NonDenseOutput()
+        output = Val(false)
         x0 = [0.25, 0.5]
         cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
             output, 0.0, x0, 100, 8, greedy!, nothing)
