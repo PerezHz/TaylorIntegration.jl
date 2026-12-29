@@ -66,9 +66,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: PerezHz/TaylorSeries.jl
-          ref: c787d337145406e6cc19a6808d1512c60f12a67d
+          ref: jp/nested-taylor1-add-subst
           path: TaylorSeries.jl
           persist-credentials: false
+      - name: Print TaylorSeries.jl commit SHA
+        run: git -C TaylorSeries.jl rev-parse HEAD
       - name: Test with JuliaDiff/TaylorSeries.jl#454
         shell: julia --project=. --color=yes {0}
         run: |
