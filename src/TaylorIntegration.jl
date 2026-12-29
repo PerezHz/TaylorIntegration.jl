@@ -45,10 +45,9 @@ end
     k::Int,
 ) where {T<:TaylorSeries.NumberNotSeriesN}
     # The equations may return a polynomial of a different order.
-    _check_jet_order(a[k-1], order(res[k]))
-    @inbounds for l in eachindex(a[k-1])
-        # res[k][l] = a[k-1][l] / k
-        TS.div!(res[k], a[k-1], k, l)
+    dest, src = res[k].coeffs, a[k-1].coeffs
+    for i in eachindex(dest, src)
+        @inbounds dest[i] = src[i] / k
     end
     return nothing
 end

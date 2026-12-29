@@ -81,11 +81,26 @@ import Logging: Warn
         @test_throws DimensionMismatch taylorinteg!(
             Val(false), modulated, 1 + Taylor1(3), 0.0, 1.0, 1e-14, cache, nothing)
 
+        # Reusing the cache must leave the initial conditions and the
+        # previously computed solution unchanged.
+        sol = taylorinteg!(Val(false), modulated, x0, 0.0, 1.0, 1e-14, cache, nothing)
+        taylorinteg!(Val(false), modulated, 2 - x0, 0.0, 0.5, 1e-14, cache, nothing)
+        @test x0 == 1 + Taylor1(2)
+        @test first(sol.x) == x0
+        @test last(sol.x) ≈ exp(1 - cos(1.0)) * x0
+
         t, x = TaylorIntegration.init_expansions(0.0, x0, degree)
         @test_throws DimensionMismatch TaylorIntegration.jetcoeffs!(
             modulated, t, Taylor1(Taylor1(3), degree), nothing)
-        @test_throws DimensionMismatch TaylorIntegration.jetcoeffs!(
-            (x, p, t) -> p, t, x, Taylor1(Taylor1(3), degree))
+        # The right-hand side can have fewer or more coefficients than x.
+        for m in (0, 1, 3)
+            @test_throws DimensionMismatch TaylorIntegration.jetcoeffs!(
+                (x, p, t) -> p, t, x, Taylor1(Taylor1(m), degree))
+            @test_throws DimensionMismatch taylorinteg!(
+                Val(false), modulated, Taylor1(m), 0.0, 1.0, 1e-14, cache, nothing)
+        end
+        t[degree] = Taylor1(1)
+        @test_throws DimensionMismatch TaylorIntegration.jetcoeffs!(modulated, t, x, nothing)
 
         # A time supplied to jetcoeffs! can have higher order terms.
         t = Taylor1(Float32[0.25, 1, 2, 0], 4)
@@ -95,6 +110,9 @@ import Logging: Warn
 
         # Supply the time directly for a system of equations.
         q0 = [x0, x0]
+        cache = TaylorIntegration.init_cache(Val(false), 0.0, q0, 100, degree, modulated!, x0)
+        @test_throws DimensionMismatch taylorinteg!(
+            Val(false), modulated!, [x0, Taylor1(1)], 0.0, 1.0, 1e-14, cache, x0)
         τ = Taylor1(degree)
         x = Taylor1.(q0, degree)
         TaylorIntegration.jetcoeffs!(modulated!, τ, x, zero.(x), similar(x), Taylor1(2))

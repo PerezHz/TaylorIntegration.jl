@@ -166,22 +166,18 @@ struct LyapunovSpectrumTRangeCache{
 end
 
 """
-    _check_jet_order(x, m)
+    _time_coefficient(t0, x0)
 
-Check that the `Taylor1` polynomial or polynomials in `x` have order `m`.
-The recursion updates their coefficients in place.
+Return `t0` as a constant polynomial in the displacement for `Taylor1`
+initial conditions. Otherwise, return `t0`.
 """
-@inline function _check_jet_order(x::Taylor1, m)
-    order(x) == m ||
-        throw(DimensionMismatch("Inconsistent orders of the Taylor1 coefficients"))
-    return nothing
-end
+@inline _time_coefficient(t0, x0) = t0
+@inline _time_coefficient(t0, x0::Taylor1{U}) where {U} = Taylor1(convert(U, t0), order(x0))
 
-@inline function _check_jet_order(x::AbstractArray, m)
-    for c in x
-        _check_jet_order(c, m)
-    end
-    return nothing
+@inline function _time_coefficient(t0, q0::AbstractArray{<:Taylor1})
+    allequal(order(x) for x in q0) ||
+        throw(DimensionMismatch("Inconsistent orders of the initial conditions"))
+    return _time_coefficient(t0, first(q0))
 end
 
 """
@@ -192,41 +188,30 @@ Return the Taylor expansion of the independent variable. For jet transport
 with `Taylor1` initial conditions, each coefficient of `t` is a constant
 polynomial in the displacement of the initial conditions.
 """
-@inline function _jet_time(t0::T, x0, order) where {T}
-    t = Taylor1(T, order)
-    t[0] = t0
-    return t
+@inline function _jet_time(t0, x0, degree)
+    c = _time_coefficient(t0, x0)
+    # Each coefficient must have its own storage.
+    coeffs = TS.FixedSizeVectorDefault{typeof(c)}(undef, degree + 1)
+    coeffs[1] = c
+    degree > 0 && (coeffs[2] = one(c))
+    for i in 3:degree+1
+        coeffs[i] = zero(c)
+    end
+    return Taylor1(coeffs)
 end
 
-@inline function _jet_time(t0, x0::Taylor1{U}, order) where {U}
-    t = Taylor1(zero(x0), order)
-    t[0][0] = convert(U, t0)
-    order > 0 && (t[1][0] = one(U))
-    return t
-end
-
-@inline function _jet_time(t0, q0::AbstractArray{<:Taylor1}, degree)
-    x0 = first(q0)
-    _check_jet_order(q0, order(x0))
-    return _jet_time(t0, x0, degree)
-end
-
-# A call to jetcoeffs! may supply higher order terms in t.
+# A direct call to jetcoeffs! may supply higher order terms in t.
 @inline _jet_time(t, x) = t
 
-@inline function _jet_time(t::Taylor1{<:Real}, x::Taylor1{Taylor1{U}}) where {U}
-    _check_jet_order(x.coeffs, order(x[0]))
-    time = Taylor1(zero(x[0]), order(t))
-    for i in eachindex(t)
-        time[i][0] = convert(U, t[i])
-    end
-    return time
+@inline function _jet_time(t::Taylor1{<:Real}, x::Taylor1{<:Taylor1})
+    time = Taylor1(map(c -> _time_coefficient(c, x[0]), t.coeffs))
+    return _jet_time(time, x)
 end
 
 @inline function _jet_time(t::Taylor1{<:Taylor1}, x::Taylor1{<:Taylor1})
-    m = order(x[0])
-    _check_jet_order(x.coeffs, m)
-    _check_jet_order(t.coeffs, m)
+    m = order(t[0])
+    all(c -> order(c) == m, t.coeffs) && all(c -> order(c) == m, x.coeffs) ||
+        throw(DimensionMismatch("Inconsistent orders of the Taylor1 coefficients"))
     return t
 end
 
@@ -234,7 +219,8 @@ end
     time = _jet_time(t, first(x))
     m = order(time[0])
     for a in Iterators.drop(x, 1)
-        _check_jet_order(a.coeffs, m)
+        all(c -> order(c) == m, a.coeffs) ||
+            throw(DimensionMismatch("Inconsistent orders of the Taylor1 coefficients"))
     end
     return time
 end
@@ -501,19 +487,26 @@ function init_cache_lyap(
 end
 
 """
-    _update_time!(t, t0, x0)
+    _update_time!(t, t0)
 
-Update the constant term of the independent variable. For jet transport
-with `Taylor1` initial conditions, check the order before reusing the cache.
+Update the constant term of the independent variable.
 """
-@inline function _update_time!(t, t0, x0)
-    t[0] = t0
-    return nothing
-end
+@inline _update_time!(t, t0) = (t[0] = t0)
+@inline _update_time!(t::Taylor1{Taylor1{T}}, t0) where {T} = (t[0][0] = convert(T, t0))
 
-@inline function _update_time!(t::Taylor1{Taylor1{T}}, t0, x0) where {T}
-    _check_jet_order(x0, order(t[0]))
-    t[0][0] = convert(T, t0)
+"""
+    _update_state!(x, x0)
+
+Update the constant term of `x`. For `Taylor1` initial conditions, reuse
+the coefficients of the polynomial in the displacement.
+"""
+@inline _update_state!(x, x0) = (x[0] = x0)
+
+@inline function _update_state!(x::Taylor1{<:Taylor1}, x0::Taylor1)
+    dest, src = x[0].coeffs, x0.coeffs
+    for i in eachindex(dest, src)
+        @inbounds dest[i] = src[i]
+    end
     return nothing
 end
 
@@ -521,16 +514,16 @@ end
 
 function update_cache!(cache::ScalarCache, t0::T, x0::U) where {T,U}
     (; t, x) = cache
-    _update_time!(t, t0, x0)
-    @inbounds x[0] = x0
+    _update_time!(t, t0)
+    _update_state!(x, x0)
     return nothing
 end
 
 function update_cache!(cache::AbstractVectorCache, t0::T, x0::Vector{U}) where {T,U}
     (; t, x) = cache
-    _update_time!(t, t0, x0)
-    @inbounds for i in eachindex(x0)
-        x[i][0] = x0[i]
+    _update_time!(t, t0)
+    for i in eachindex(x, x0)
+        _update_state!(x[i], x0[i])
     end
     return nothing
 end

@@ -132,9 +132,9 @@ end
 function ODEqCore.initialize!(integrator, c::TaylorMethodConstantCache)
     (; u, t, f, p) = integrator
     tT = c.tT
-    TaylorIntegration._update_time!(tT, t, u)
+    TaylorIntegration._update_time!(tT, t)
     TaylorSeries.zero!(c.uT)
-    c.uT[0] = u
+    TaylorIntegration._update_state!(c.uT, u)
     TaylorIntegration.__jetcoeffs!(c.parse_eqs, f, tT, c.uT, p, c.rv)
     # FSAL stuff
     integrator.kshortsize = 2
@@ -151,8 +151,8 @@ function ODEqCore.perform_step!(integrator, cache::TaylorMethodConstantCache)
     (; u, t, dt, f, p) = integrator
     tT = cache.tT
     u = evaluate(cache.uT, dt)
-    TaylorIntegration._update_time!(tT, t + dt, u)
-    cache.uT[0] = u
+    TaylorIntegration._update_time!(tT, t + dt)
+    TaylorIntegration._update_state!(cache.uT, u)
     TaylorIntegration.__jetcoeffs!(cache.parse_eqs, f, tT, cache.uT, p, cache.rv)
     k = f(u, p, t + dt) # For the interpolation, needs k at the updated point
     integrator.stats.nf += 1
@@ -181,9 +181,9 @@ function ODEqCore.perform_step!(integrator, cache::TaylorMethodCache)
     (; t, dt, u, f, p) = integrator
     (; k, tT, uT, duT, uauxT, parse_eqs, rv) = cache
     evaluate!(uT, dt, u)
-    TaylorIntegration._update_time!(tT, t + dt, u)
+    TaylorIntegration._update_time!(tT, t + dt)
     for i in eachindex(u)
-        @inbounds uT[i][0] = u[i]
+        @inbounds TaylorIntegration._update_state!(uT[i], u[i])
         @inbounds TaylorSeries.zero!(duT[i], 0)
     end
     TaylorIntegration.__jetcoeffs!(parse_eqs, f, tT, uT, duT, uauxT, p, rv)
@@ -280,7 +280,7 @@ end
 function update_jetcoeffs_cache!(u, f, p, cache::TaylorMethodCache)
     (; tT, uT, duT, uauxT, parse_eqs, rv) = cache
     @inbounds for i in eachindex(u)
-        @inbounds uT[i][0] = u[i]
+        @inbounds TaylorIntegration._update_state!(uT[i], u[i])
         @inbounds TaylorSeries.zero!(duT[i], 0)
     end
     TaylorIntegration.__jetcoeffs!(parse_eqs, f, tT, uT, duT, uauxT, p, rv)
@@ -316,7 +316,7 @@ function ODEqCore._ode_addsteps!(
             copyat_or_push!(k, 2, f(u, p, t + dt))
         end
     end
-    TaylorIntegration._update_time!(cache.tT, t + dt, u)
+    TaylorIntegration._update_time!(cache.tT, t + dt)
     update_jetcoeffs_cache!(u, f, p, cache)
     nothing
 end
