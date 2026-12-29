@@ -75,6 +75,31 @@ import Logging: Warn
             @test t[0] == 0.25 * one(x0)
         end
 
+        # Equations which require a time with real coefficients.
+        typed(x, p, t::Taylor1{<:Real}) = x
+        function typed!(dx, x, p, t::Taylor1{<:Real})
+            dx[1] = x[1]
+            dx[2] = -x[2]
+            return nothing
+        end
+        sol = @test_logs (Warn, r"Using a time with real coefficients") match_mode = :any taylorinteg(
+            typed, x0, 0.0, 1.0, degree, 1e-14)
+        @test last(sol.x) ≈ exp(1.0) * x0
+
+        # Initial polynomials of different orders share one expansion in time.
+        mixed = [x0, 1 + Taylor1(3)]
+        for times in ((0.0, 1.0), (0.0:0.25:1.0,))
+            sol = @test_logs (Warn, r"Using a time with real coefficients") match_mode = :any taylorinteg(
+                typed!, mixed, times..., degree, 1e-14)
+            @test sol.x[end, 1] ≈ exp(1.0) * (1 + Taylor1(3))
+            @test sol.x[end, 2] ≈ exp(-1.0) * mixed[2]
+            @test order.(mixed) == [2, 3]
+        end
+
+        sol = taylorinteg(modulated!, mixed, 0.0, 1.0, degree, 1e-14, Taylor1(3))
+        @test sol.x[end, 1] ≈ exp(1 - cos(1.0)) * (1 + Taylor1(3))
+        @test sol.x[end, 2] ≈ exp(sin(Taylor1(3))) * mixed[2]
+
         @test_throws DimensionMismatch taylorinteg(
             modulated!, [x0, Taylor1(3)], 0.0, 1.0, degree, 1e-14, Taylor1(2))
         cache = TaylorIntegration.init_cache(Val(false), 0.0, x0, 100, degree, modulated)

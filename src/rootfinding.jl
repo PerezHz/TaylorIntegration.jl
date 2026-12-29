@@ -337,6 +337,7 @@ function taylorinteg(
     @assert order ≥ eventorder "`eventorder` must be less than or equal to `order`"
 
     # Allocation
+    q0 = _common_order(q0)
     cache = init_cache(Val(dense), t0, q0, maxsteps, order, f!, params; parse_eqs)
 
     return taylorinteg!(
@@ -483,6 +484,7 @@ function taylorinteg(
     @assert (issorted(trange) || issorted(trange, rev = true)) "`trange` or `reverse(trange)` must be sorted"
 
     # Allocation
+    q0 = _common_order(q0)
     cache = init_cache(Val(false), trange, q0, maxsteps, order, f!, params; parse_eqs)
 
     return taylorinteg!(

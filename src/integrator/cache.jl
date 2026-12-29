@@ -166,6 +166,20 @@ struct LyapunovSpectrumTRangeCache{
 end
 
 """
+    _common_order(q0)
+
+For `Taylor1` initial conditions of different orders, extend the shorter
+polynomials with zeros to the largest order. Leave `q0` unchanged otherwise.
+"""
+_common_order(q0) = q0
+
+function _common_order(q0::AbstractVector{<:Taylor1})
+    allequal(order(x) for x in q0) && return q0
+    m = maximum(order, q0)
+    return [Taylor1(x.coeffs, m) for x in q0]
+end
+
+"""
     _time_coefficient(t0, x0)
 
 Return `t0` as a constant polynomial in the displacement for `Taylor1`

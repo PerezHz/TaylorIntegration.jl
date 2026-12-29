@@ -1,5 +1,21 @@
 # This file is part of the TaylorIntegration.jl package; MIT licensed
 
+# Equations written for a time with real coefficients may already account
+# for the displacement. Prefer the nested time whenever the method accepts it.
+@inline _rhs_time(t, f, args...) = t
+
+@inline function _rhs_time(t::Taylor1{Taylor1{T}}, f::F, args::Vararg{Any,N}) where {T<:Real,F,N}
+    applicable(f, args..., t) && return t
+    # A time supplied to jetcoeffs! may depend on the displacement.
+    all(c -> all(iszero, Iterators.drop(c.coeffs, 1)), t.coeffs) || return t
+    time = Taylor1(map(constant_term, t.coeffs))
+    applicable(f, args..., time) || return t
+    @warn """Using a time with real coefficients for `$f`. Products of time and state
+    may be incorrect in Taylor1 jet transport. Use `t::Taylor1` or omit the type
+    declaration.""" maxlog = 1 _id = typeof(f)
+    return time
+end
+
 # jetcoeffs!
 @doc doc"""
     jetcoeffs!(eqsdiff, t, x, params)
@@ -28,7 +44,7 @@ function jetcoeffs!(
     x::Taylor1{U},
     params,
 ) where {T<:Union{Real,Taylor1},U<:Number}
-    time = _jet_time(t, x)
+    time = _rhs_time(_jet_time(t, x), eqsdiff, x, params)
     xorder = order(x)
     for ord = 0:xorder-1
         ordnext = ord + 1
@@ -75,7 +91,7 @@ function jetcoeffs!(
     xaux::AbstractArray{Taylor1{U},N},
     params,
 ) where {T<:Union{Real,Taylor1},U<:Number,N}
-    time = _jet_time(t, x)
+    time = _rhs_time(_jet_time(t, x), eqsdiff!, dx, xaux, params)
     xorder = order(x[1])
     for ord = 0:xorder-1
         ordnext = ord + 1

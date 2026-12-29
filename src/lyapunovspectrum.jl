@@ -314,6 +314,7 @@ function lyap_taylorinteg(
     dof = length(q0)
 
     # Allocation
+    q0 = _common_order(q0)
     cache = init_cache_lyap(t0, q0, maxsteps, order, f!, params; parse_eqs)
 
     # If user does not provide Jacobian, check number of TaylorN variables and initialize _dv
@@ -459,6 +460,7 @@ function lyap_taylorinteg(
     @assert (issorted(trange) || issorted(trange, rev = true)) "`trange` or `reverse(trange)` must be sorted"
 
     # Allocation
+    q0 = _common_order(q0)
     cache = init_cache_lyap(trange, q0, maxsteps, order, f!, params; parse_eqs)
 
     # If user does not provide Jacobian, check number of TaylorN variables and initialize _dv

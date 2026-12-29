@@ -127,14 +127,21 @@ last(sol.x)
 
 Here `x` and `t` in the equations of motion have type
 `Taylor1{Taylor1{Float64}}`. A polynomial parameter `p` in a product
-such as `p * x` remains independent of time. For a system of ODEs the
-initial polynomials must have the same order. For example, use
-`[1 + ξ, zero(ξ)]` for a displacement in the first component only.
+such as `p * x` remains independent of time. For a system of ODEs,
+`taylorinteg` extends the initial polynomials of lower order with zeros
+to the largest order. Use the same order for polynomial parameters.
+For example, use `[1 + ξ, zero(ξ)]` for a displacement in the first
+component only.
 
 This applies to both the default and the parsed methods of
-[`TaylorIntegration.jetcoeffs!`](@ref). If the equations of motion or the
-functions they call specify `t::Taylor1{<:Real}`, use `t::Taylor1` or omit the type
-declaration. In this example, `constant_term(t)` is a polynomial in
+[`TaylorIntegration.jetcoeffs!`](@ref). In the equations of motion and
+the functions they call, use `t::Taylor1` or omit the type declaration.
+For compatibility, the default method still passes a time with real
+coefficients to equations that require `t::Taylor1{<:Real}` and issues
+a warning. In this case a product such as `sin(t) * x` may give
+incorrect results.
+
+In the example above, `constant_term(t)` is a polynomial in
 `ξ` and `constant_term(constant_term(t))` gives the time at the beginning
 of the step. The times in `sol.t` remain real.
 
