@@ -388,10 +388,10 @@ function init_cache(
     q0::Vector{U},
     maxsteps::Int,
     order::Int,
-    f!,
+    f!::F,
     params = nothing;
     parse_eqs::Bool = true,
-) where {U,T}
+) where {U,T,F}
     # Initialize the vector of Taylor1 expansions
     t, x, dx = init_expansions(t0, q0, order)
     # Determine if specialized jetcoeffs! method exists
