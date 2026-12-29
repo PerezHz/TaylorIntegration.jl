@@ -44,7 +44,8 @@ instead. Use [`_store_value!`](@ref) when the caller has an array slot that can
 be updated directly.
 """
 @inline function _copy_value!(dest::Taylor1{U}, src::Taylor1{U}) where {U<:Number}
-    length(dest) == length(src) || return _stored_value(src)
+    # Several unsaved entries may share the same Taylor1(NaN, 0).
+    length(dest) == length(src) > 1 || return _stored_value(src)
     TS.identity!(dest, src)
     return dest
 end

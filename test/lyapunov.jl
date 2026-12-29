@@ -51,6 +51,25 @@ import Logging: Warn
             jac[1, 1] = 2t * x[1]
             return nothing
         end
+        # The components of the initial condition must be stored independently,
+        # also for Taylor expansions of order zero.
+        function diagonal!(dx, x, p, t)
+            dx[1] = x[1]
+            dx[2] = -x[2]
+            return nothing
+        end
+        function diagonal_jac!(jac, x, p, t)
+            jac[1, 1] = one(t)
+            jac[2, 2] = -one(t)
+            return nothing
+        end
+        q = [1 + Taylor1(0), 2 + Taylor1(0)]
+        ts = [0.0, 0.0]
+        for sol in (taylorinteg(diagonal!, q, ts, 16, 1e-14),
+                    lyap_taylorinteg(diagonal!, q, ts, 16, 1e-14, nothing, diagonal_jac!))
+            @test sol.x[1, :] == sol.x[2, :] == [1 + Taylor1(0), 2 + Taylor1(0)]
+        end
+
         for m in (0, 2), times in ((0.0, 0.2), (0.0:0.05:0.2,), (0.0:-0.05:-0.2,))
             q0 = [1 + Taylor1(m)]
             sol = lyap_taylorinteg(quadratic!, q0, times..., 16, 1e-14, nothing,
