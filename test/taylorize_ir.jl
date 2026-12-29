@@ -87,8 +87,8 @@ end
     g(dx, x, p, t) = (true, dx[1])
     x0 = [0.6, 1.2, 0.1, -0.5]
     for times in ((0.0, 10.0), (0.0:0.25:10.0,))
-        sol = taylorinteg(pendula!, g, x0, times..., 20, 1e-16, 2)
-        ref = taylorinteg(pendula!, g, x0, times..., 20, 1e-16, 2; parse_eqs = false)
+        sol = taylorinteg(pendula!, x0, times..., 20, 1e-16, 2; g = g)
+        ref = taylorinteg(pendula!, x0, times..., 20, 1e-16, 2; g = g, parse_eqs = false)
         @test sol.t ≈ ref.t
         @test sol.x ≈ ref.x
         @test !isempty(sol.tevents)
@@ -237,7 +237,7 @@ end
     check_coefficients(phases!, x0, nothing, 12)
     check_coefficients(slices!, x0, nothing, 12)
     check_coefficients(coupled!, x0, 2, 12)
-    output = Val(false)
+    output = TI.NonDenseOutput()
     cache = TI.init_cache(output, 0.0, x0, 100, 12, coupled!, 1)
     @test cache.parse_eqs === Val(true)
     # Change the length of the temporary arrays between integrations.
@@ -564,7 +564,7 @@ end
 end
 
 @testset "Threaded loops" begin
-    output = Val(false)
+    output = TI.NonDenseOutput()
     u, v = variables(JetSpace(order = 2, variables = [:u, :v]))
     for x0 in ([0.25, 0.5], [0.25 + u, 0.5 + v])
         cache = @test_logs TI.init_cache(output, 0.0, x0, 100, 12, threaded!, 0.25)
@@ -614,7 +614,7 @@ end
     end
     args = TI.init_expansions(0.0, [1.0, 2.0], 8)
     @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(overwrite!), args..., nothing)
-    output = Val(false)
+    output = TI.NonDenseOutput()
     cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
         output, 0.0, 0.1, 100, 8, unsupported)
     @test cache.parse_eqs === Val(false)
@@ -666,7 +666,7 @@ end
     u, v = variables(sp)
     x0 = 0.5 + u
     q0 = [1.3 + u, v]
-    output = Val(false)
+    output = TI.NonDenseOutput()
     check_coefficients(linear!, [x0], 0.5 + v, 12; t0 = 0.0)
     check_coefficients(phases!, q0, nothing, 12; t0 = 0.25)
     check_coefficients(mixed, x0, 2, 12; t0 = 0.25)
@@ -777,7 +777,7 @@ end
     @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), t, x, dx, 1, rv)
 
     # The order of the initial perturbation can coincide with the order in time.
-    output = Val(false)
+    output = TI.NonDenseOutput()
     for m in (2, 8)
         ξ = Taylor1(m)
         x0 = [1 + ξ]
@@ -837,7 +837,7 @@ end
     end
 
     @testset "Threaded loops with the default method" begin
-        output = Val(false)
+        output = TI.NonDenseOutput()
         x0 = [0.25, 0.5]
         cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
             output, 0.0, x0, 100, 8, greedy!, nothing)

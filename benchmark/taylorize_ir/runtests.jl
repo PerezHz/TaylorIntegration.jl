@@ -338,10 +338,10 @@ end
     for (label, _, f, q, p, tf) in problems()
         @testset "$label" begin
             check_coefficients(f, q, p, 28)
-            cache = TI.init_cache(Val(false), 0.0, q, 1000, 28, f, p)
+            cache = TI.init_cache(TI.NonDenseOutput(), 0.0, q, 1000, 28, f, p)
             @test cache.parse_eqs === Val(true)
             @test cache.rv isa TaylorizeIR.Jet
-            sol = taylorinteg!(Val(false), f, q, 0.0, tf, 1e-18, cache, p)
+            sol = taylorinteg!(TI.NonDenseOutput(), f, q, 0.0, tf, 1e-18, cache, p)
             ref = taylorinteg(f, q, 0.0, tf, 28, 1e-18, p; parse_eqs = false, dense = false)
             @test sol.t ≈ ref.t
             @test sol.x ≈ ref.x
@@ -399,12 +399,12 @@ end
     q = [0.2, -0.7, -0.1, 0.9]
     j = check_coefficients(coupled!, q, 3, 20)
     @test all(j.tmp[i] !== j.tmp[k] for i in eachindex(j.tmp) for k in 1:i-1)
-    cache = TI.init_cache(Val(false), 0.0, q, 100, 20, coupled!, 1)
+    cache = TI.init_cache(TI.NonDenseOutput(), 0.0, q, 100, 20, coupled!, 1)
     @test cache.parse_eqs === Val(true)
     n = length(cache.rv.tmp)
     for p in (4, 1, 2, 4)
         reverse!(q)
-        sol = taylorinteg!(Val(false), coupled!, q, 0.0, 0.5, 1e-15, cache, p)
+        sol = taylorinteg!(TI.NonDenseOutput(), coupled!, q, 0.0, 0.5, 1e-15, cache, p)
         ref = taylorinteg(coupled!, q, 0.0, 0.5, 20, 1e-15, p; parse_eqs = false)
         @test sol.t ≈ ref.t
         @test sol.x ≈ ref.x
@@ -418,8 +418,8 @@ end
     @test length(j.tmp) == 6  # sine, cosine and negation per pendulum
     derivative_event(dx, x, p, t) = (true, dx[1])
     for g in (Derived.pendulum_event, derivative_event), times in ((0.0, 10.0), (10.0, 0.0), (0.0:0.25:10.0,))
-        sol = taylorinteg(f, g, q, times..., 20, 1e-16, p)
-        ref = taylorinteg(f, g, q, times..., 20, 1e-16, p; parse_eqs = false)
+        sol = taylorinteg(f, q, times..., 20, 1e-16, p; g = g)
+        ref = taylorinteg(f, q, times..., 20, 1e-16, p; g = g, parse_eqs = false)
         @test !isempty(sol.tevents)
         for field in (:t, :x, :p, :tevents, :xevents, :gresids)
             @test isequal(getproperty(sol, field), getproperty(ref, field))
@@ -455,9 +455,9 @@ end
     @test_throws DimensionMismatch TI._allocate_jetcoeffs!(Val(add_parameter), t, x, Taylor1(2))
     @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(unsupported), t, x, nothing)
     cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
-        Val(false), 0.0, 0.1, 100, 8, unsupported)
+        TI.NonDenseOutput(), 0.0, 0.1, 100, 8, unsupported)
     @test cache.parse_eqs === Val(false)
-    sol = taylorinteg!(Val(false), unsupported, 0.1, 0.0, 0.2, 1e-12, cache, nothing)
+    sol = taylorinteg!(TI.NonDenseOutput(), unsupported, 0.1, 0.0, 0.2, 1e-12, cache, nothing)
     @test last(sol.x) ≈ 0.1 * exp(0.2)
 end
 
