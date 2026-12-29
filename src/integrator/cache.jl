@@ -452,6 +452,21 @@ function init_cache(
 end
 
 """
+    _init_variations!(x0, jt, q0)
+
+Copy the initial conditions and set the initial matrix of variations to
+the identity, retaining the order of the Taylor expansions in `q0`.
+"""
+function _init_variations!(x0, jt, q0)
+    _copy_state!(view(x0, 1:length(q0)), q0)
+    for j in axes(jt, 2), i in axes(jt, 1)
+        jt[i, j] = i == j ? one(q0[i]) : zero(q0[i])
+    end
+    copyto!(x0, length(q0) + 1, jt, 1, length(jt))
+    return nothing
+end
+
+"""
     init_cache_lyap(t0, q0, maxsteps, order, f!, params[=nothing]; parse_eqs=true)
     init_cache_lyap(trange, q0, maxsteps, order, f!, params[=nothing]; parse_eqs=true)
 
@@ -470,8 +485,9 @@ function init_cache_lyap(
 ) where {U}
     # Initialize the vector of Taylor1 expansions
     dof = length(q0)
-    jt = [i == j ? one(q0[i]) : zero(q0[i]) for i in eachindex(q0), j in eachindex(q0)]
-    x0 = vcat(q0, vec(jt))
+    jt = Matrix{U}(undef, dof, dof)
+    x0 = similar(q0, dof + length(jt))
+    _init_variations!(x0, jt, q0)
     t0 = times isa AbstractVector ? first(times) : times
     t, x, dx = init_expansions(t0, x0, order)
     parse_eqs, rv =
@@ -506,7 +522,7 @@ function init_cache_lyap(
         _parse_eqs_val(parse_eqs),
     )
     if times isa AbstractVector
-        cache = LyapunovSpectrumTRangeCache(tv, xv, nothing, xaux, x0, similar(q0), aux...)
+        cache = LyapunovSpectrumTRangeCache(tv, xv, nothing, xaux, x0, zero.(q0), aux...)
         fill!(cache.xv, U(NaN))
         fill!(cache.λ, U(NaN))
         return cache

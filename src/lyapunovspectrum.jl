@@ -297,7 +297,7 @@ Initialize the trajectory at `q0` and the solution of the variational
 equations at the identity matrix. Set the initial exponents and the
 accumulated sums to zero, also when reusing the cache.
 """
-function _working_state!(cache::AbstractLyapunovCache, output, q0::Vector{U}) where {U}
+function _working_state!(cache::AbstractLyapunovCache, output, q0::Vector)
     if cache isa LyapunovSpectrumCache && !(output isa NonDenseOutput)
         throw(ArgumentError("Expected output at each step"))
     elseif cache isa LyapunovSpectrumTRangeCache && !(output isa TimeRangeOutput)
@@ -306,11 +306,11 @@ function _working_state!(cache::AbstractLyapunovCache, output, q0::Vector{U}) wh
     (; jt, x0, λ, λtsum) = cache
     dof = length(λtsum)
     length(q0) == dof || throw(DimensionMismatch("The length of q0 must match the cache"))
-    copyto!(jt, I)
-    copyto!(x0, 1, q0, 1, dof)
-    copyto!(x0, dof + 1, jt, 1, length(jt))
-    fill!(view(λ, :, 1), zero(U))
-    fill!(λtsum, zero(U))
+    _init_variations!(x0, jt, q0)
+    for i in eachindex(q0)
+        λ[i, 1] = zero(q0[i])
+        λtsum[i] = zero(q0[i])
+    end
     return x0, output isa TimeRangeOutput ? cache.q1 : nothing
 end
 
@@ -352,8 +352,8 @@ time `tspan`. The initial values of the exponents are zero.
 function _store_state!(cache::AbstractLyapunovCache, iter, x0, tspan)
     (; xv, λ, λtsum) = cache
     for i in eachindex(λtsum)
-        xv[i, iter] = x0[i]
-        λ[i, iter] = iszero(tspan) ? zero(tspan) : λtsum[i] / tspan
+        xv[i, iter] = _stored_value(x0[i])
+        λ[i, iter] = iszero(tspan) ? zero(λtsum[i]) : λtsum[i] / tspan
     end
     return nothing
 end
@@ -388,8 +388,8 @@ function save_step!(output::TimeRangeOutput, cache::LyapunovSpectrumTRangeCache,
         end
         modifiedGS!(cache)
         for i in eachindex(λtsum)
-            xv[i, iter] = sample[i]
-            λ[i, iter] = iszero(tspan) ? zero(tspan) : (λtsum[i] + log(RH[i, i])) / tspan
+            xv[i, iter] = _stored_value(sample[i])
+            λ[i, iter] = iszero(tspan) ? zero(λtsum[i]) : (λtsum[i] + log(RH[i, i])) / tspan
         end
         iter += 1
     end
