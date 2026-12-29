@@ -42,6 +42,21 @@ import Logging: Warn
             end
         end
 
+        # A polynomial parameter is independent of time (TaylorSeries.jl#454).
+        @taylorize shifted(x, p, t) = (sin(t) + p) * x
+        @taylorize function shifted!(dx, x, p, t)
+            dx[1] = (p - sin(t)) * x[1]
+            return nothing
+        end
+        ξ = Taylor1(2)
+        p = 0.5 + ξ
+        for (rhs, q0, s) in ((shifted, 1 + ξ, 1), (shifted!, [1 + ξ], -1))
+            cache = TI.init_cache(Val(false), 0.0, q0, 100, 16, rhs, p)
+            @test cache.parse_eqs === Val(true)
+            sol = taylorinteg!(Val(false), rhs, q0, 0.0, 1.0, 1e-14, cache, p)
+            @test last(sol.x) ≈ (1 + ξ) * exp(p + s * (1 - cos(1.0)))
+        end
+
         # The time can also be supplied directly to the parsed methods.
         τ = Taylor1(16)
         x0 = 1 + Taylor1(2)

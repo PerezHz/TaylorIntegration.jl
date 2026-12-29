@@ -62,6 +62,18 @@ jobs:
             ${{ runner.os }}-test-${{ env.cache-name }}-
             ${{ runner.os }}-test-
             ${{ runner.os }}-
+      # Remove these steps once TaylorSeries.jl #454 is released.
+      - uses: actions/checkout@v6
+        with:
+          repository: PerezHz/TaylorSeries.jl
+          ref: c787d337145406e6cc19a6808d1512c60f12a67d
+          path: TaylorSeries.jl
+          persist-credentials: false
+      - name: Test with JuliaDiff/TaylorSeries.jl#454
+        shell: julia --project=. --color=yes {0}
+        run: |
+          using Pkg
+          Pkg.develop(path="TaylorSeries.jl")
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
       - uses: julia-actions/julia-processcoverage@v1
