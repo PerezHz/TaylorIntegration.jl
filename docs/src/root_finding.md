@@ -72,11 +72,10 @@ H(x0)
 The scalar function `g`, which may depend on the time `t`, the vector of dependent
 variables `x`, the velocities `dx`, and perhaps some parameters `params`, following
 again the convention of `DifferentialEquations.jl`, defines the surface of section
-by means of the condition ``g(dx, x, params, t) = 0``. Internally, the function
-`g` is assumed to return a `Tuple{Bool, Taylor1{T}}`, where `T` corresponds to
-`eltype(x[1])` (`x::Vector{Taylor1{T}}`). In the particular case that the user
-wishes to discard a particular crossing (or crossings), the function `g` must return
-a `false` value, as will be illustrated below.
+by means of the condition ``g(dx, x, params, t) = 0``. We pass `g` as a keyword
+argument to `taylorinteg`. The function returns a tuple consisting of a `Bool`
+and a `Taylor1`. To detect a crossing, the first component must be `true` at
+both ends of the step and the second component must change sign.
 
 For the present example, we are looking for crossings through the surface ``x=0``,
 which corresponds to `x[1]==0`, restricting the crossings to satisfy ``\dot x > 0``. i.e., `x[3]>0`. We thus define the function `g` as
@@ -114,7 +113,8 @@ nothing # hide
 We generate `nconds` random initial conditions in a small neighborhood around
 `x0` and integrate the equations of
 motion from `t0=0` to `tmax=135`, using a polynomial of order 25 and absolute
-tolerance `1e-25`:
+tolerance `1e-25`. We save the times and the values of the dependent variables
+at the crossings, given by `tevents` and `xevents`, respectively.
 ```@example poincare
 using TaylorIntegration
 
@@ -124,10 +124,10 @@ for i in 1:nconds
     x_ini .= x0 .+ 0.005 .* [0.0, sqrt(rand1)*cos(2pi*rand2), 0.0, sqrt(rand1)*sin(2pi*rand2)]
     px!(x_ini, E0)   # ensure initial energy is E0
 
-    sol_i = taylorinteg(henonheiles!, g, x_ini, 0.0, 135.0,
-        25, 1e-25, maxsteps=30000);
-    tvSv[i] = vcat(0.0, sol_i.t)
-    xvSv[i] = vcat(transpose(x_ini), sol_i.x)
+    sol_i = taylorinteg(henonheiles!, x_ini, 0.0, 135.0,
+        25, 1e-25; g, maxsteps=30000);
+    tvSv[i] = vcat(0.0, sol_i.tevents)
+    xvSv[i] = vcat(transpose(x_ini), sol_i.xevents)
     gvSv[i] = vcat(0.0, sol_i.gresids)
 end
 nothing # hide
@@ -202,7 +202,7 @@ nothing # hide
 
 We are now set to carry out the integration.
 ```@example poincare
-solTN = taylorinteg(henonheiles!, g, x0TN, 0.0, 135.0, 25, 1e-25, maxsteps=30000);
+solTN = taylorinteg(henonheiles!, x0TN, 0.0, 135.0, 25, 1e-25; g, maxsteps=30000);
 nothing # hide
 ```
 

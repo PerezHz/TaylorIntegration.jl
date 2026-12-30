@@ -142,16 +142,15 @@ end
         @test a2 == a1
     end
 
-    # Root finding without events (a rotating pendulum: `x[1]` never vanishes). The only allocation
-    # per step is the copy of the polynomial of the event function (`_stored_event_tuple`), which
-    # avoids aliasing; this test guards that nothing else allocates in the bookkeeping of each step.
-    @testset "Root finding: at most one allocation per step (no events)" begin
-        roots(tf) = taylorinteg(perf_pendulum!, perf_noevent, [1.0, 3.0], 0.0, tf, 28, 1.0e-20;
-            maxsteps = 10_000, parse_eqs = true, dense = false)
+    # The event function returns a component of the state. Saving its constant
+    # term should not allocate at each step when there are no crossings.
+    @testset "Root finding: no allocations per step (no events)" begin
+        roots(tf) = taylorinteg(perf_pendulum!, [1.0, 3.0], 0.0, tf, 28, 1.0e-20;
+            g = perf_noevent, maxsteps = 10_000, parse_eqs = true, dense = false)
         a1, n1 = perf_count_steps(roots, 50.0)
         a2, n2 = perf_count_steps(roots, 100.0)
         @test n2 > n1 + 50
-        @test a2 - a1 <= n2 - n1
+        @test a2 == a1
     end
 
     # `_has_parsed_method` must agree with the (slower) `methodswith`

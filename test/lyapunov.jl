@@ -51,6 +51,25 @@ import Logging: Warn
             jac[1, 1] = 2t * x[1]
             return nothing
         end
+        # The components of the initial condition must be stored independently,
+        # also for Taylor expansions of order zero.
+        function diagonal!(dx, x, p, t)
+            dx[1] = x[1]
+            dx[2] = -x[2]
+            return nothing
+        end
+        function diagonal_jac!(jac, x, p, t)
+            jac[1, 1] = one(t)
+            jac[2, 2] = -one(t)
+            return nothing
+        end
+        q = [1 + Taylor1(0), 2 + Taylor1(0)]
+        ts = [0.0, 0.0]
+        for sol in (taylorinteg(diagonal!, q, ts, 16, 1e-14),
+                    lyap_taylorinteg(diagonal!, q, ts, 16, 1e-14, nothing, diagonal_jac!))
+            @test sol.x[1, :] == sol.x[2, :] == [1 + Taylor1(0), 2 + Taylor1(0)]
+        end
+
         for m in (0, 2), times in ((0.0, 0.2), (0.0:0.05:0.2,), (0.0:-0.05:-0.2,))
             q0 = [1 + Taylor1(m)]
             sol = lyap_taylorinteg(quadratic!, q0, times..., 16, 1e-14, nothing,
@@ -130,6 +149,206 @@ import Logging: Warn
         end
         @test istriu(RH) #is RH an upper triangular matrix?
         @test prod(diag(RH) .> 0.0) #are the diagonal elements of RH positive?
+    end
+
+    @testset "Test Lyapunov spectrum integrator: linear equation" begin
+        @taylorize function linear!(dx, x, a, t)
+            dx[1] = a * x[1]
+            nothing
+        end
+        function linear_jac!(jac, x, a, t)
+            jac[1, 1] = a + zero(x[1])
+            nothing
+        end
+
+        variables!("δ", order = 1, numvars = 1, nowarn = true)
+        q0 = [1.0]
+        a = 0.5
+        trange = 1.0:0.125:2.0
+
+        # Several output times per step, including the end of the first step
+        for jac in (nothing, linear_jac!), ts in (trange, reverse(collect(trange)))
+            sol = lyap_taylorinteg(
+                linear!, q0, ts, _order, _abstol, a, jac; maxstepsize = 0.5,
+            )
+            @test sol.t == ts
+            @test sol.x[:, 1] ≈ exp.(a .* (ts .- first(ts)))
+            @test iszero(sol.λ[1, 1])
+            @test sol.λ[2:end, 1] ≈ fill(a, length(ts) - 1)
+        end
+
+        sol = lyap_taylorinteg(linear!, q0, [1.0], _order, _abstol, a)
+        @test sol.t == [1.0]
+        @test sol.x[1, :] == q0
+        @test sol.λ == zeros(1, 1)
+
+        # A prescribed time at the end of the last accepted step is available
+        # even when the maximum number of steps is reached.
+        ts = [1.0, 1.5, 1.5, 2.0, 2.0]
+        sol = @test_logs (Warn, max_iters_reached()) lyap_taylorinteg(
+            linear!, q0, ts, _order, _abstol, a; maxstepsize = 0.5, maxsteps = 1,
+        )
+        @test sol.λ[2:3, 1] ≈ [a, a]
+        @test sol.x[2:3, 1] ≈ fill(exp(a / 2), 2)
+        @test all(isnan, sol.λ[4:end, 1])
+        @test all(isnan, sol.x[4:end, 1])
+
+        cache = TaylorIntegration.init_cache_lyap(ts, q0, 8, _order, linear!, a)
+        @test_throws ArgumentError TaylorIntegration.lyap_taylorinteg!(
+            linear!, q0, 0.0, 1.0, _abstol, cache.rv, cache, a, linear_jac!,
+        )
+        @test ts == [1.0, 1.5, 1.5, 2.0, 2.0]
+        sol = TaylorIntegration.lyap_taylorinteg!(
+            linear!, q0, ts, _abstol, cache.rv, cache, a, nothing;
+            maxstepsize = 0.5, copy_solution = Val(true),
+        )
+        @test sol.λ[2:end, 1] ≈ fill(a, 4)
+        @test sol.x[2:end, 1] ≈ exp.(a .* (ts[2:end] .- 1))
+        repeated = TaylorIntegration.lyap_taylorinteg!(
+            linear!, 2q0, fill(2.0, 5), _abstol, cache.rv, cache, a, nothing,
+        )
+        @test repeated.λ == zeros(5, 1)
+        @test repeated.x == fill(2.0, 5, 1)
+        stopped = @test_logs (Warn, r"The step-size is zero") lyap_taylorinteg(
+            linear!, q0, [1.0, 1.0, 2.0], _order, _abstol, a; maxstepsize = 0.0,
+        )
+        @test isequal(vec(stopped.x), [1.0, 1.0, NaN])
+        @test isequal(vec(stopped.λ), [0.0, 0.0, NaN])
+        @test sol.x[1, 1] == q0[1]
+        @test sol.λ[end, 1] ≈ a
+
+        @testset "Test `taylorstep!` for the Lyapunov spectrum" begin
+            local TI = TaylorIntegration
+            @test TI.AbstractLyapunovCache <: TI.AbstractVectorCache
+            for times in (1.0, trange), parse_eqs in (false, true)
+                cache = TI.init_cache_lyap(times, q0, 8, _order, linear!, a; parse_eqs)
+                reference = TI.init_cache_lyap(times, q0, 8, _order, linear!, a; parse_eqs)
+                @test cache isa TI.AbstractLyapunovCache
+                @test cache.parse_eqs === Val(parse_eqs)
+                (; t, x, dx, xaux, δx, dδx, jac, dvars, varsaux, rv) = cache
+                # The previous positional method required initialized variations.
+                cache.dvars[1] = one(t) * TaylorN(Taylor1{Float64}, 1, order = 1)
+                # The Jacobian function, relative tolerance and step size bounds are optional.
+                for opts in ((), (linear_jac!,), (linear_jac!, _reltol),
+                             (linear_jac!, _reltol, 50.0), (linear_jac!, 0.0, 0.0, 0.5))
+                    if isempty(opts)
+                        expected = @inferred TI.taylorstep!(reference, linear!, _abstol, a)
+                    else
+                        expected = @inferred TI.taylorstep!(
+                            reference, linear!, _abstol, a, Base.tail(opts)...; jacobianfunc! = first(opts),
+                        )
+                    end
+                    @test_deprecated r"lyap_taylorstep!.*deprecated.*taylorstep!"s begin
+                        δt = @inferred TI.lyap_taylorstep!(
+                            cache.parse_eqs, linear!, t, x, dx, xaux, δx, dδx, jac, _abstol,
+                            dvars, varsaux, a, rv, opts...,
+                        )
+                        @test δt == expected
+                        @test x == reference.x
+                        @test dx == reference.dx
+                        @test jac == reference.jac
+                    end
+                    length(opts) == 3 && @test expected == 50.0
+                    length(opts) == 4 && @test expected == 0.5
+                end
+                @test reference.x[2](0.5) ≈ exp(a * 0.5)
+                @test TI.taylorstep!(reference, linear!, _abstol, a, 0.0, 0.0, 0.5) == 0.5
+                if times isa AbstractVector
+                    @test length(cache.q1) == length(q0)
+                    @test all(isnan, cache.xv)
+                    @test all(isnan, cache.λ)
+                end
+            end
+        end
+
+        # Reuse the cache with different initial conditions
+        for times in ((1.0, 2.0), (trange,))
+            cache = TaylorIntegration.init_cache_lyap(first(times), q0, 8, _order, linear!, a)
+            (; parse_eqs, rv) = cache
+            sol = @test_logs min_level = Logging.Warn TaylorIntegration.lyap_taylorinteg!(
+                linear!, q0, times..., _abstol, rv, cache, a, linear_jac!;
+                parse_eqs, maxstepsize = 0.5,
+            )
+            @test sol.x[end, 1] ≈ exp(a)
+            @test sol.λ[end, 1] ≈ a
+
+            # The initial matrix of the variational equations must be the identity
+            sol = @test_logs (Warn, max_iters_reached()) TaylorIntegration.lyap_taylorinteg!(
+                linear!, 2q0, times..., _abstol, rv, cache, a, linear_jac!;
+                parse_eqs, maxsteps = 1, maxstepsize = 0.4,
+            )
+            @test sol.x[2, 1] ≈ 2exp(a * (sol.t[2] - sol.t[1]))
+            @test sol.λ[2, 1] ≈ a
+            if times == (trange,)
+                @test all(isnan, sol.x[5:end, 1])
+                @test all(isnan, sol.λ[5:end, 1])
+            end
+        end
+    end
+
+    @testset "Updating the coefficients of the Jacobian in-place" begin
+        function diagonal!(dx, x, a, t)
+            dx[1] = a * x[1]
+            dx[2] = -a * x[2]
+            nothing
+        end
+        function diagonal_jac!(jac, x, a, t)
+            jac[1, 1][0] = a
+            jac[2, 2][0] = -a
+            nothing
+        end
+        function coupled!(dx, x, a, t)
+            dx[1] = t * x[1] + a[0] * x[2]
+            dx[2] = x[1]^2 / 2
+            nothing
+        end
+        function coupled_jac!(jac, x, a, t)
+            jac[1, 1][0] = t[0]
+            jac[1, 1][1] = t[1]
+            jac[1, 2] = a
+            jac[2, 1] = x[1]
+            nothing
+        end
+
+        for times in ((0.0, 1.0), (0.0:0.125:1.0,))
+            local TI = TaylorIntegration
+            sol = lyap_taylorinteg(
+                diagonal!, ones(2), times..., _order, _abstol, 0.5, diagonal_jac!;
+                maxstepsize = 0.5,
+            )
+            @test sol.λ[2:end, 1] ≈ fill(0.5, length(sol.t) - 1)
+            @test sol.λ[2:end, 2] ≈ fill(-0.5, length(sol.t) - 1)
+
+            # A previous Jacobian may contain entries from both params and x.
+            q0 = ones(2)
+            a = Taylor1(-1.0, _order)
+            cache = TI.init_cache_lyap(first(times), q0, 100, _order, coupled!, a;
+                                       parse_eqs = false)
+            TI.lyap_taylorinteg!(coupled!, q0, times..., _abstol, cache.rv, cache, a,
+                                 coupled_jac!)
+            @test cache.jac[1, 1][1] == 1.0
+            @test cache.jac[1, 2] === a
+            @test cache.jac[2, 1] === cache.x[1]
+            reused = TI.lyap_taylorinteg!(diagonal!, q0, times..., _abstol, cache.rv,
+                                          cache, 0.5, diagonal_jac!; maxstepsize = 0.5)
+            @test a == Taylor1(-1.0, _order)
+            @test cache.jac[1, 1][1] == 0.0
+            @test reused.x ≈ sol.x
+            @test reused.λ ≈ sol.λ
+
+            # The first-order variations retain the variables used to initialize them.
+            variables!("δ", order = 1, numvars = 2, nowarn = true)
+            for i in eachindex(cache.dvars)
+                cache.dvars[i] = one(cache.x[1]) * TaylorN(Taylor1{Float64}, i, order = 1)
+            end
+            dvars = copy(cache.dvars)
+            variables!("ξ", order = 1, numvars = 3, nowarn = true)
+            auto = TI.lyap_taylorinteg!(diagonal!, q0, times..., _abstol, cache.rv,
+                                        cache, 0.5, nothing; maxstepsize = 0.5)
+            @test all(cache.dvars .=== dvars)
+            @test auto.x ≈ sol.x
+            @test auto.λ ≈ sol.λ
+        end
     end
 
     @testset "Test Lyapunov spectrum integrator (t0, tmax): Lorenz system" begin
@@ -531,7 +750,7 @@ import Logging: Warn
             lorenz_jac!;
             maxsteps = 2000,
         ))
-        xw2_, λw2_ = solw2_.x, solw2.λ
+        xw2_, λw2_ = solw2_.x, solw2_.λ
         @test xw2 == xw2_
         @test λw2 == λw2_
         solz2_ = (@test_logs min_level = Logging.Warn lyap_taylorinteg(
@@ -545,7 +764,7 @@ import Logging: Warn
             lorenz_jac!;
             maxsteps = 2000,
         ))
-        tz2_, xz2_, λz2_ = solz2_.t, solz2_.x, solz2.λ
+        tz2_, xz2_, λz2_ = solz2_.t, solz2_.x, solz2_.λ
         @test λw2_[end, :] == λz2_[end, :]
         @test xw2_[end, :] == xz2_[end, :]
         @test tz2_[end] == trange[end]

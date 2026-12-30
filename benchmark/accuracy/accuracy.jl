@@ -95,8 +95,7 @@ function integrate(f!, q0, params, t0, tf, order, abstol, mode; maxsteps = 1_000
     t = t0
     while t < tf
         TI.update_cache!(cache, t, x0)
-        δt = TI.taylorstep!(cache.parse_eqs, f!, cache.t, cache.x, cache.dx, cache.xaux,
-            abstol, params, cache.rv)
+        δt = TI.taylorstep!(cache, f!, abstol, params)
         dt = _step(mode, t, δt, tf)
         iszero(dt) && error("step below the resolution of the time variable")
         evaluate!(cache.x, dt, x0)

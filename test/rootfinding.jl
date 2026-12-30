@@ -6,6 +6,79 @@ using LinearAlgebra: norm
 using Logging
 import Logging: Warn
 
+module TestSurfaceCrossing
+using TaylorIntegration, Test, Logging
+import TaylorIntegration: surfacecrossing
+
+# NEOs.jl extends surfacecrossing for its own event type.
+struct RootFindingEvent{U<:Number}
+    flag::Bool
+    func::Taylor1{U}
+end
+
+surfacecrossing(old::RootFindingEvent, new::RootFindingEvent, eventorder::Int) =
+    surfacecrossing((old.flag, old.func), (new.flag, new.func), eventorder)
+
+@testset "Extending `surfacecrossing`" begin
+    u, v = variables(JetSpace(order = 2, variables = [:u, :v]))
+    for x in (0.0, Taylor1(2), u + v)
+        a = RootFindingEvent(true, Taylor1([x - 1, x + 1], 1))
+        b = RootFindingEvent(true, Taylor1([x + 1, x + 1], 1))
+        c = RootFindingEvent(true, Taylor1([x - 1, x - 1], 1))
+        z = RootFindingEvent(true, Taylor1([x, x], 1))
+        @test (@test_logs min_level = Logging.Warn surfacecrossing(a, b, 0))
+        @test surfacecrossing(b, a, 0)
+        @test !surfacecrossing(a, b, 1)
+        @test !surfacecrossing(a, c, 0)
+        @test surfacecrossing(a, c, 1)
+        @test !surfacecrossing(a, z, 0)
+        @test !surfacecrossing(z, b, 0)
+        @test !surfacecrossing(RootFindingEvent(false, a.func), b, 0)
+        @test !surfacecrossing(a, RootFindingEvent(false, b.func), 0)
+    end
+end
+end
+
+struct PositionEvent{T}
+    position::T
+end
+(g::PositionEvent)(dx, x, p, t) = (true, x[1] - g.position)
+
+@testset "Optional event function" begin
+    local TI = TaylorIntegration
+    f(x, p, t) = one(x)
+    function f!(dx, x, p, t)
+        dx[1] = one(x[1])
+        return nothing
+    end
+    g = PositionEvent(0.25)
+    for times in ((0, 1.0), (Float32[0, 1],))
+        for (rhs, q0) in ((f, 0), (f!, [0]))
+            sol = taylorinteg(rhs, q0, times..., 6, 1e-16)
+            @test taylorinteg(rhs, q0, times..., 6, 1e-16; g = nothing) == sol
+            @test isnothing(sol.tevents) && isnothing(sol.xevents) && isnothing(sol.gresids)
+        end
+        @test_throws ArgumentError taylorinteg(f, 0, times..., 6, 1e-16; g)
+        sol = taylorinteg(f!, [0], times..., 6, 1e-16; g)
+        @test sol.tevents == sol.xevents[:, 1] == [0.25]
+        @test sol.gresids == [0.0]
+    end
+
+    # Reuse the same cache with and without an event function.
+    output = TI.NonDenseOutput()
+    cache = TI.init_cache(output, 0.0, [0.0], 3, 6, f!)
+    args = (0.0, 1.0, 1e-16, cache, nothing)
+    sol = @inferred taylorinteg!(output, f!, [0.0], args...; g)
+    @test sol.tevents == [0.25]
+    for eventorder in (-1, 7)
+        @test_throws AssertionError taylorinteg!(output, f!, [1.0], args...; g, eventorder)
+        @test cache.xv[:, 1] == [0.0]
+    end
+    plain = @inferred taylorinteg!(output, f!, [0.0], args...; g = nothing)
+    @test plain.t == sol.t && plain.x == sol.x
+    @test isnothing(plain.tevents)
+end
+
 @testset "Testing `rootfinding.jl`" begin
 
     max_iters_reached() = "Maximum number of integration steps reached; exiting.\n"
@@ -37,12 +110,12 @@ import Logging: Warn
     #warm-up lap and preliminary tests
     sol = (@test_logs (Warn, max_iters_reached()) taylorinteg(
         pendulum!,
-        g,
         x0,
         t0,
         Tend,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1,
     ))
     tv, xv, tvS, xvS, gvS = sol.t, sol.x, sol.tevents, sol.xevents, sol.gresids
@@ -56,12 +129,12 @@ import Logging: Warn
 
     solN = (@test_logs (Warn, max_iters_reached()) taylorinteg(
         pendulum!,
-        g,
         x0N,
         t0,
         3Tend,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1,
     ))
     tvN, xvN, tvSN, xvSN, gvSN = solN.t, solN.x, solN.tevents, solN.xevents, solN.gresids
@@ -80,12 +153,12 @@ import Logging: Warn
 
     sol1 = (@test_logs (Warn, max_iters_reached()) taylorinteg(
         pendulum!,
-        g,
         x01,
         t0,
         3Tend,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1,
     ))
     tv1, xv1, tvS1, xvS1, gvS1 = sol1.t, sol1.x, sol1.tevents, sol1.xevents, sol1.gresids
@@ -105,12 +178,12 @@ import Logging: Warn
     #testing 0-th order root-finding
     sol = (@test_logs min_level = Logging.Warn taylorinteg(
         pendulum!,
-        g,
         x0,
         t0,
         3Tend,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         reltol = _reltol,
     ))
@@ -124,12 +197,12 @@ import Logging: Warn
     #testing 0-th order root-finding with dense output
     sol = (@test_logs min_level = Logging.Warn taylorinteg(
         pendulum!,
-        g,
         x0,
         t0,
         3Tend,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         dense = true,
         reltol=_reltol,
@@ -149,21 +222,21 @@ import Logging: Warn
     tvr = [t0, Tend / 2, Tend, 3Tend / 2, 2Tend, 5Tend / 2, 3Tend]
     @test_throws AssertionError taylorinteg(
         pendulum!,
-        g,
         x0,
         view(tvr, :),
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         eventorder = _order + 1,
     )
     solr = (@test_logs min_level = Logging.Warn taylorinteg(
         pendulum!,
-        g,
         x0,
         view(tvr, :),
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         reltol=_reltol,
     ))
@@ -177,15 +250,59 @@ import Logging: Warn
     @test norm(gvSr[:]) < eps()
     @test norm(tvS - tvSr, Inf) < 5E-15
 
+    # Five events with only the initial and final times requested.
+    endpoints = taylorinteg(pendulum!, x0, [t0, 3Tend], _order, _abstol; g,
+                            maxsteps = 1000, reltol = _reltol)
+    @test endpoints.tevents == tvSr
+    @test endpoints.xevents == xvSr
+    @test endpoints.gresids == gvSr
+
+    # With no crossings, the storage for the events is independent of maxsteps.
+    short = [t0, Tend / 4]
+    few = taylorinteg(pendulum!, x0, short, _order, _abstol; g, maxsteps = 100)
+    many = taylorinteg(pendulum!, x0, short, _order, _abstol; g, maxsteps = 50_000)
+    @test isempty(few.xevents) && isempty(many.xevents)
+    @test Base.summarysize((few.tevents, few.xevents, few.gresids)) ==
+          Base.summarysize((many.tevents, many.xevents, many.gresids))
+
+    @testset "Initial and final times of different types" begin
+        trange = Real[t0, 0.0625, 0.5, 1]
+        opts = (maxstepsize = 0.125,)
+        cache = TaylorIntegration.init_cache(Val(false), trange, x0, 100, _order, pendulum!)
+        complete = taylorinteg!(pendulum!, x0, trange, _abstol, cache, nothing; g, opts...)
+        reference = taylorinteg(pendulum!, x0, trange, _order, _abstol; g, opts...)
+        @test complete.x == reference.x == taylorinteg(
+            pendulum!, x0, Float64.(trange), _order, _abstol; g, opts...).x
+
+        # Reject an inexact final time before writing to the cache.
+        @test_throws ArgumentError taylorinteg!(
+            pendulum!, -x0, Real[t0, 0.0625, 0.125, 1//3], _abstol, cache, nothing; g, opts...)
+        @test transpose(cache.xv) == complete.x
+
+        # Only the first two prescribed times are reached in one step.
+        stopped = (@test_logs (Warn, max_iters_reached()) taylorinteg!(
+            pendulum!, x0, trange, _abstol, cache, nothing; g, opts..., maxsteps = 1))
+        @test stopped.x[1:2, :] == complete.x[1:2, :]
+        @test all(isnan, stopped.x[3:end, :])
+
+        cache = TaylorIntegration.init_cache(Val(false), t0, x0, 100, _order, pendulum!)
+        step = taylorinteg!(Val(false), pendulum!, x0, t0, 1, _abstol, cache, nothing; g, opts...)
+        @test step.t[end] === 1.0
+        @test step.x[end, :] == complete.x[end, :]
+        @test_throws ArgumentError taylorinteg!(
+            Val(false), pendulum!, -x0, t0, 1//3, _abstol, cache, nothing; g, opts...)
+        @test cache.xv[:, 1] == x0
+    end
+
     #testing 0-th order root-finding + TaylorN jet transport
     solN = (@test_logs min_level = Logging.Warn taylorinteg(
         pendulum!,
-        g,
         x0N,
         t0,
         3Tend,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
     ))
     tvN, xvN, tvSN, xvSN, gvSN = solN.t, solN.x, solN.tevents, solN.xevents, solN.gresids
@@ -196,15 +313,21 @@ import Logging: Warn
     @test norm(tvSN() - tvr[2:end-1], Inf) < 1E-13
     @test norm(xvSN() - xvS, Inf) < 1E-14
 
+    # Keep all the Taylor coefficients when the arrays for the events grow.
+    endpointsN = taylorinteg(pendulum!, x0N, [t0, 3Tend], _order, _abstol; g, maxsteps = 1000)
+    @test endpointsN.tevents == tvSN
+    @test endpointsN.xevents == xvSN
+    @test endpointsN.gresids == gvSN
+
     #testing 0-th order root-finding + TaylorN jet transport + dense output
     solN = (@test_logs min_level = Logging.Warn taylorinteg(
         pendulum!,
-        g,
         x0N,
         t0,
         3Tend,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         dense = true,
     ))
@@ -233,13 +356,13 @@ import Logging: Warn
     sol_root_cache1 = (@test_logs min_level = Logging.Warn TaylorIntegration.taylorinteg!(
         Val(true),
         pendulum!,
-        g,
         x0N,
         t0,
         Tend / 4,
         _abstol,
         root_cache,
         nothing;
+        g,
         maxsteps = 100,
         reltol = _reltol,
     ))
@@ -249,13 +372,13 @@ import Logging: Warn
     sol_root_cache2 = (@test_logs min_level = Logging.Warn TaylorIntegration.taylorinteg!(
         Val(true),
         pendulum!,
-        g,
         x0N .+ [0.1, 0.0],
         t0,
         Tend / 4,
         _abstol,
         root_cache,
         nothing;
+        g,
         maxsteps = 100,
         reltol = _reltol,
     ))
@@ -268,12 +391,12 @@ import Logging: Warn
     #testing 0-th root-finding + Taylor1 jet transport
     sol1 = (@test_logs min_level = Logging.Warn taylorinteg(
         pendulum!,
-        g,
         x01,
         t0,
         3Tend,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
     ))
     tv1, xv1, tvS1, xvS1, gvS1 = sol1.t, sol1.x, sol1.tevents, sol1.xevents, sol1.gresids
@@ -287,12 +410,12 @@ import Logging: Warn
     #testing surface higher order crossing detections and root-finding
     @test_throws AssertionError taylorinteg(
         pendulum!,
-        g,
         x0,
         t0,
         3Tend,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         eventorder = _order + 1,
         newtoniter = 2,
@@ -300,12 +423,12 @@ import Logging: Warn
 
     sol = (@test_logs (Warn, err_newton_raphson()) match_mode = :any taylorinteg(
         pendulum!,
-        g,
         x0,
         t0,
         3Tend,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         eventorder = 2,
         newtoniter = 2,
@@ -321,12 +444,12 @@ import Logging: Warn
     # testing backward integrations
     solb = (@test_logs (Warn, err_newton_raphson()) match_mode = :any taylorinteg(
         pendulum!,
-        g,
         xv[end, :],
         3Tend,
         t0,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         eventorder = 2,
         newtoniter = 2,
@@ -341,12 +464,12 @@ import Logging: Warn
     #testing higher order root-finding + TaylorN jet transport
     solN = (@test_logs min_level = Logging.Warn taylorinteg(
         pendulum!,
-        g,
         x0N,
         t0,
         3Tend,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         eventorder = 2,
     ))
@@ -361,12 +484,12 @@ import Logging: Warn
     #testing higher root-finding + Taylor1 jet transport
     sol1 = (@test_logs min_level = Logging.Warn taylorinteg(
         pendulum!,
-        g,
         x01,
         t0,
         3Tend,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         eventorder = 2,
     ))
@@ -383,22 +506,22 @@ import Logging: Warn
     tspan = t0:Δt:(3Tend-0.125)
     sol1r = (@test_logs min_level = Logging.Warn taylorinteg(
         pendulum!,
-        g,
         x01,
         tspan,
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         eventorder = 2,
     ))
     xv1r, tvS1r, xvS1r, gvS1r = sol1r.x, sol1r.tevents, sol1r.xevents, sol1r.gresids
     sol1rb = (@test_logs min_level = Logging.Warn taylorinteg(
         pendulum!,
-        g,
         xv1r[end, :],
         reverse(tspan),
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         eventorder = 2,
     ))
@@ -416,15 +539,157 @@ import Logging: Warn
 
     @test_throws AssertionError taylorinteg(
         pendulum!,
-        g,
         x0,
         rand(t0:Δt:3Tend, 100),
         _order,
-        _abstol,
+        _abstol;
+        g,
         maxsteps = 1000,
         eventorder = 2,
         newtoniter = 2,
     )
+end
+
+@testset "Crossings in the last integration steps" begin
+    function f!(dx, x, p, t)
+        dx[1] = one(x[1])
+        return nothing
+    end
+    g(dx, x, p, t) = (p, x[1])
+
+    # x(t) = t - troot crosses zero inside a single step or in either of two steps.
+    for trange in (0.0:0.25:1.0, 1.0:-0.25:0.0)
+        t0, tmax = first(trange), last(trange)
+        cache = TaylorIntegration.init_cache(Val(false), trange, [0.0], 3, 6, f!, true)
+        for (h, s) in ((1.0, 0.375), (0.5, 0.125), (0.5, 0.875))
+            troot = t0 + s * (tmax - t0)
+            q0 = [t0 - troot]
+            opts = (maxsteps = 3, maxstepsize = h)
+            sampled = @inferred taylorinteg!(f!, q0, trange, 1e-16, cache, true; g, opts...)
+            for dense in (true, false)
+                sol = taylorinteg(f!, q0, t0, tmax, 6, 1e-16, true; g, opts..., dense)
+                @test sol.tevents == sampled.tevents == [troot]
+                @test sol.xevents == sampled.xevents == zeros(1, 1)
+                @test sol.gresids == sampled.gresids == [0.0]
+            end
+
+            # Reuse the cache with the first component of g set to false.
+            skipped = taylorinteg!(f!, q0 .+ 0.0625, trange, 1e-16, cache, false; g,
+                                   opts..., copy_solution = Val(false))
+            @test isempty(skipped.tevents) && isempty(skipped.gresids)
+            @test size(skipped.xevents) == (0, 1)
+            @test sampled.x[:, 1] == trange .- troot
+            @test skipped.x == sampled.x .+ 0.0625
+        end
+    end
+
+    # The derivative of x(t)^2 changes sign, although x(t)^2 does not.
+    g2(dx, x, p, t) = (true, x[1]^2)
+    sol = taylorinteg(f!, [-0.25], [0.0, 1.0], 6, 1e-16; g = g2, eventorder = 1)
+    @test sol.tevents == [0.25]
+    @test sol.gresids == [0.0]
+
+    # Allow for roundoff relative to the elapsed time when integrating
+    # backwards to zero. A crossing further inside the interval is retained.
+    near_zero(dx, x, p, t) = (true, t - p)
+    for offset in (1.25eps(), 2eps())
+        sol = taylorinteg(f!, [1.5], [1.5, 0.0], 8, 1e-16, offset; g = near_zero,
+                          maxstepsize = 1.375)
+        @test sol.tevents == (offset < 1.5eps() ? Float64[] : [offset])
+    end
+
+    # An event may depend on time alone, also during jet transport.
+    gt(dx, x, p, t) = (true, t - 0.125)
+    for h in (0.25, 1.0)
+        sol = taylorinteg(f!, [1.0 + Taylor1(2)], 0.0, 1.0, 8, 1e-16; g = gt, maxstepsize = h)
+        @test sol.tevents == [0.125]
+        @test sol.xevents[1, 1] == 1.125 + Taylor1(2)
+    end
+    disabled(dx, x, p, t) = (false, Taylor1(0.0, 0))
+    @test isempty(taylorinteg(f!, [0.0], 0.0, 1.0, 8, 1e-16; g = disabled, eventorder = 1).tevents)
+
+    # Only the event function needs to be evaluated at the final time.
+    function restricted!(dx, x, p, t)
+        @assert t[0] < 1.0
+        dx[1] = one(x[1])
+        return nothing
+    end
+    gated(dx, x, p, t) = (x[1][0] < p && dx[1][0] == 1.0, x[1])
+    for limit in (0.5, 1.0)
+        sol = taylorinteg(restricted!, [-0.25], [0.0, 1.0], 8, 1e-16, limit; g = gated)
+        @test sol.tevents == (limit == 0.5 ? Float64[] : [0.25])
+    end
+
+    # Newton's method alone converges to a zero outside the integration interval.
+    cubic(dx, x, p, t) = (true, (t - 0.2) * (t - 1.1) * (t - 1.2))
+    for trange in ([0.0, 1.0], [1.0, 0.0])
+        sol = taylorinteg(f!, [0.0], trange, 8, 1e-16; g = cubic)
+        @test sol.tevents ≈ [0.2]
+        @test abs(only(sol.gresids)) < 1e-15
+    end
+end
+
+@testset "Values of the event function at crossings" begin
+    function unit_rate!(dx, x, p, t)
+        dx[1] = one(x[1])
+        return nothing
+    end
+
+    # The Taylor expansion of g about zero need not converge at the endpoint.
+    positive(dx, x, p, t) = (true, inv(1 + 2t))
+    fractional(dx, x, p, t) = (true, (t - 0.3) / (1 + 2t))
+    high_order(dx, x, p, t) = (true, 1 - 2t^8)
+    function borrowed(dx, x, buffer, t)
+        TaylorSeries.identity!(buffer, t - 0.25)
+        return true, buffer
+    end
+
+    for times in ((0.0, 1.0), ([0.0, 1.0],))
+        sol = taylorinteg(unit_rate!, [0.0], times..., 7, 1e-16; g = positive)
+        @test isempty(sol.tevents)
+        for ord in (7, 8)
+            sol = taylorinteg(unit_rate!, [0.0], times..., ord, 1e-16; g = fractional)
+            te = only(sol.tevents)
+            @test te ≈ 0.3 atol = 1e-15
+            @test only(sol.gresids) == (te - 0.3) / (1 + 2te)
+        end
+        sol = taylorinteg(unit_rate!, [0.0], times..., 7, 1e-16; g = high_order)
+        @test only(sol.tevents) ≈ 2.0^(-1/8)
+
+        # The second call to g overwrites the polynomial returned by the first.
+        buffer = Taylor1(0.0, 8)
+        sol = taylorinteg(unit_rate!, [0.0], times..., 8, 1e-16, buffer; g = borrowed)
+        @test sol.tevents == [0.25]
+        @test sol.xevents[:, 1] == [0.25]
+        @test sol.gresids == [0.0]
+    end
+
+    # A real event on a complex state and a Float64 event on a Float32 state.
+    # Check both the first of several steps and a single step.
+    event(dx, x, p, t) = (true, p * (t - 0.125))
+    for h in (0.25, 1.0), (q0, p) in (([1.0 + 1.0im], 1.0), (Float32[0], 1e-50))
+        sol = taylorinteg(unit_rate!, q0, 0.0, 1.0, 8, 1e-16, p; g = event, maxstepsize = h)
+        @test sol.tevents == [0.125]
+        @test sol.xevents[:, 1] == q0 .+ 0.125
+        @test sol.gresids == [0.0]
+    end
+
+    # Sign changes should not be lost when the product underflows.
+    @test TaylorIntegration.surfacecrossing(-1e-200, 1e-200)
+
+    # The initial time and the tolerance may have different types.
+    trange = Real[0f0, 1.0]
+    sol = taylorinteg(unit_rate!, [1.0], trange, 8, 1e-16, 1.0; g = event,
+                      maxstepsize = 0.25)
+    @test sol.t === trange
+    @test sol.tevents == [0.125]
+
+    # The time of the crossing may depend on the initial conditions.
+    position(dx, x, p, t) = (true, x[1])
+    ξ = Taylor1(2)
+    sol = taylorinteg(unit_rate!, [-0.25 + ξ], 0.0, 1.0, 8, 1e-16; g = position)
+    @test only(sol.tevents) == 0.25 - ξ
+    @test iszero(only(sol.xevents))
 end
 
 @testset "Root evaluation with pre-allocated auxiliaries" begin

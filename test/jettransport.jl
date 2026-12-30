@@ -149,8 +149,8 @@ import Logging: Warn
 
         # The event function uses the same independent variable.
         event(dx, x, p, t) = (true, t - 0.45)
-        sol = taylorinteg(modulated!, event, q0, 0.0, 1.0, degree, 1e-14, Taylor1(2);
-                          maxstepsize = 0.1)
+        sol = taylorinteg(modulated!, q0, 0.0, 1.0, degree, 1e-14, Taylor1(2);
+                          g = event, maxstepsize = 0.1)
         @test only(sol.tevents) ≈ 0.45 * one(x0)
         @test sol.xevents[1, 1] ≈ exp(1 - cos(0.45)) * x0
 

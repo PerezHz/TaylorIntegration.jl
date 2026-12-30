@@ -44,7 +44,8 @@ instead. Use [`_store_value!`](@ref) when the caller has an array slot that can
 be updated directly.
 """
 @inline function _copy_value!(dest::Taylor1{U}, src::Taylor1{U}) where {U<:Number}
-    length(dest) == length(src) || return _stored_value(src)
+    # Several unsaved entries may share the same Taylor1(NaN, 0).
+    length(dest) == length(src) > 1 || return _stored_value(src)
     TS.identity!(dest, src)
     return dest
 end
@@ -98,11 +99,7 @@ polynomials. It preserves the values from `q0` without aliasing the user's input
 or later cache mutations.
 """
 function _stored_state(q0::AbstractVector{U}) where {U<:Number}
-    x0 = similar(q0)
-    @inbounds for i in eachindex(q0)
-        _store_value!(x0, q0[i], i)
-    end
-    return x0
+    return _copy_state!(similar(q0), q0)
 end
 
 """
@@ -115,20 +112,22 @@ entries are updated in place and incompatible or scalar entries are replaced in
 the vector slot.
 """
 function _copy_state!(dest::AbstractVector{U}, src::AbstractVector{U}) where {U<:Number}
-    @inbounds for i in eachindex(src)
+    @inbounds for i in eachindex(dest, src)
         _store_value!(dest, src[i], i)
     end
     return dest
 end
 
 """
-    _store_state_column!(
+    _store_state!(xv::AbstractVector, nsteps::Int, x0::Number)
+    _store_state!(
         xv::AbstractMatrix{U},
         nsteps::Int,
         x0::AbstractVector{U},
     ) where {U<:Number}
 
-Store the state vector `x0` in column `nsteps` of `xv`. Previously assigned
+Store the scalar `x0` in `xv[nsteps]` or the state vector `x0` in column
+`nsteps` of `xv`. For vector-valued states, previously assigned
 non-isbits entries are reused when possible, so cache reuse does not require
 allocating new Taylor polynomial objects for every stored state.
 
@@ -137,7 +136,12 @@ For immutable `isbits` element types, values are assigned directly. For mutable
 Taylor-valued states, unassigned slots receive independent stored copies and
 assigned slots are updated in place through [`_store_value!`](@ref).
 """
-function _store_state_column!(xv::AbstractMatrix{U}, nsteps::Int,
+function _store_state!(xv::AbstractVector, nsteps::Int, x0::Number)
+    xv[nsteps] = x0
+    return nothing
+end
+
+function _store_state!(xv::AbstractMatrix{U}, nsteps::Int,
         x0::AbstractVector{U}) where {U<:Number}
     @inbounds for i in eachindex(x0)
         _store_value!(xv, x0[i], i, nsteps)
@@ -145,249 +149,55 @@ function _store_state_column!(xv::AbstractMatrix{U}, nsteps::Int,
     return nothing
 end
 
-# set_psol!
-@doc doc"""
-    set_psol!(::Val{true}, psol::Array{Taylor1{U},1}, nsteps::Int, x::Taylor1{U}) where {U<:Number}
-    set_psol!(::Val{true}, psol::Array{Taylor1{U},2}, nsteps::Int, x::Vector{Taylor1{U}}) where {U<:Number}
-    set_psol!(::Val{false}, args...)
-
-Auxiliary function to save Taylor polynomials in a call to [`taylorinteg`](@ref).
-
-When the first argument is `Val(true)`, the method stores the current working
-Taylor polynomial(s) into `psol`, the dense-output cache backing field `:p` in
-[`TaylorSolution`](@ref). Scalar integrations store one polynomial per step;
-vector integrations store one polynomial per component and step. Assigned
-`psol` slots are reused in place through [`_store_value!`](@ref), so repeated
-uses of a preallocated cache do not allocate fresh dense polynomials for every
-stored step. When the first argument is `Val(false)`, the method returns
-`nothing`.
-
-See also [`init_psol`](@ref).
 """
-@inline function set_psol!(
-    ::Val{true},
-    psol::Array{Taylor1{U},1},
-    nsteps::Int,
-    x::Taylor1{U},
-) where {U<:Number}
-    _store_value!(psol, x, nsteps)
-    return nothing
-end
-@inline function set_psol!(
-    ::Val{true},
-    psol::Array{Taylor1{U},2},
-    nsteps::Int,
-    x::Vector{Taylor1{U}},
-) where {U<:Number}
-    @inbounds for j in eachindex(x)
-        _store_value!(psol, x[j], j, nsteps)
-    end
-    return nothing
-end
-@inline set_psol!(::Val{false}, args...) = nothing
+    _promote_state(x0::Number, t0)
+    _promote_state(q0::Vector, t0)
 
-# init_psol
-@doc doc"""
-    init_psol(::Val{true}, maxsteps::Int, ::Int, ::Taylor1{U}) where {U<:Number}
-    init_psol(::Val{true}, maxsteps::Int, dof::Int, ::Array{Taylor1{U},1}) where {U<:Number}
-    init_psol(::Val{false}, ::Int, ::Int, ::Taylor1{U}) where {U<:Number}
-    init_psol(::Val{false}, ::Int, ::Int, ::Array{Taylor1{U},1}) where {U<:Number}
-
-Auxiliary function to initialize the dense-output storage `psol` during a call
-to [`taylorinteg`](@ref).
-
-When the first argument is `Val(true)`, the method allocates the array that will
-store Taylor polynomials for dense output and later become field `:p` in
-[`TaylorSolution`](@ref). Scalar integrations use a vector of length
-`maxsteps`; vector integrations use a `dof x maxsteps` matrix. The storage is
-left uninitialized so [`set_psol!`](@ref) can populate only the steps that are
-actually taken. When the first argument is `Val(false)`, the method returns
-`nothing`.
+Return the initial condition `x0` promoted with `t0`. For several dependent
+variables, convert the components of `q0` to the type obtained by promoting
+`first(q0)` with `t0`.
 """
-@inline function init_psol(
-    ::Val{true},
-    maxsteps::Int,
-    ::Int,
-    ::Taylor1{U},
-) where {U<:Number}
-    return Array{Taylor1{U}}(undef, maxsteps)
+_promote_state(x0::Number, t0) = first(promote(x0, t0))
+function _promote_state(q0::Vector, t0)
+    U = typeof(_promote_state(first(q0), t0))
+    return convert(Vector{U}, q0)
 end
-@inline function init_psol(
-    ::Val{true},
-    maxsteps::Int,
-    dof::Int,
-    ::Array{Taylor1{U},1},
-) where {U<:Number}
-    return Array{Taylor1{U}}(undef, dof, maxsteps)
-end
-
-@inline init_psol(::Val{false}, ::Int, ::Int, ::Taylor1{U}) where {U<:Number} = nothing
-@inline init_psol(::Val{false}, ::Int, ::Int, ::Array{Taylor1{U},1}) where {U<:Number} =
-    nothing
 
 # taylorinteg
 function taylorinteg(
     f,
-    x0::U,
+    q0::Union{U,Vector{U}},
     t0::T,
-    tmax::T,
+    tmax::S,
     order::Int,
-    abstol::T,
+    abstol::V,
     params = nothing;
     maxsteps::Int = 500,
     parse_eqs::Bool = true,
     dense::Bool = true,
-    reltol::T = zero(T),
-    minstepsize::T = zero(T),
-    maxstepsize::T = T(Inf)
-) where {T<:Real,U<:Number}
+    g::G = nothing,
+    eventorder::Int = 0,
+    newtoniter::Int = 10,
+    nrabstol::Union{Nothing,Real} = nothing,
+    reltol::V = zero(V),
+    minstepsize::V = zero(V),
+    maxstepsize::V = V(Inf)
+) where {G,U<:Number,T<:Real,S<:Real,V<:Real}
 
-    # Allocation
-    cache = init_cache(Val(dense), t0, x0, maxsteps, order, f, params; parse_eqs)
-
-    return taylorinteg!(Val(dense), f, x0, t0, tmax, abstol, cache, params; maxsteps,
-                        reltol, minstepsize, maxstepsize, copy_solution=Val(false))
-end
-
-function taylorinteg!(
-    dense::Val{D},
-    f::F,
-    x0::U,
-    t0::T,
-    tmax::T,
-    abstol::T,
-    cache::ScalarCache,
-    params;
-    maxsteps::Int = 500,
-    reltol::T = zero(T),
-    minstepsize::T = zero(T),
-    maxstepsize::T = T(Inf),
-    copy_solution::Val = Val(true)
-) where {F,T<:Real,U<:Number,D}
-
-    (; tv, xv, psol, t, x, rv, parse_eqs) = cache
-
-    # Initial conditions
-    update_cache!(cache, t0, x0)
-    nsteps = 1
-    @inbounds tv[1] = t0
-    @inbounds xv[1] = x0
-    sign_tstep = copysign(1, tmax - t0)
-
-    # Integration
-    while sign_tstep * t0 < sign_tstep * tmax
-        δt = taylorstep!(parse_eqs, f, t, x, abstol, params, rv, reltol,
-                         minstepsize, maxstepsize) # δt is positive!
-        # Below, δt has the proper sign according to the direction of the integration
-        if iszero(δt)
-            @warn("""The step-size is zero; aborting integration.""")
-            break
-        end
-        # δt = sign_tstep * min(δt, sign_tstep * (tmax - t0))
-        δt = _exact_step(t0, sign_tstep * δt, tmax, sign_tstep)
-        if iszero(δt)
-            @warn("""The step-size is below the resolution of the time variable; aborting integration.""")
-            break
-        end
-        x0 = evaluate(x, δt) # new initial condition
-        set_psol!(dense, psol, nsteps, x) # Store the Taylor polynomial solution
-        t0 += δt
-        update_cache!(cache, t0, x0)
-        nsteps += 1
-        @inbounds tv[nsteps] = t0
-        @inbounds xv[nsteps] = x0
-        if nsteps > maxsteps
-            @warn("""
-            Maximum number of integration steps reached; exiting.
-            """)
-            break
-        end
+    # Promote integer initial conditions and mixed time and tolerance types
+    if U <: Integer || T !== S || T !== V
+        t0, tmax, abstol, reltol, minstepsize, maxstepsize, _ = promote(
+            t0, tmax, abstol, reltol, minstepsize, maxstepsize, one(Float64))
+        q0 = _promote_state(q0, t0)
     end
 
-    return build_solution(copy_solution, tv, xv, psol, nsteps)
-end
-
-
-function taylorinteg(
-    f!,
-    q0::Vector{U},
-    t0::T,
-    tmax::T,
-    order::Int,
-    abstol::T,
-    params = nothing;
-    maxsteps::Int = 500,
-    parse_eqs::Bool = true,
-    dense::Bool = true,
-    reltol::T = zero(T),
-    minstepsize::T = zero(T),
-    maxstepsize::T = T(Inf)
-) where {T<:Real,U<:Number}
-
     # Allocation
+    output = _step_output(dense)
     q0 = _common_order(q0)
-    cache = init_cache(Val(dense), t0, q0, maxsteps, order, f!, params; parse_eqs)
-
-    return taylorinteg!(Val(dense), f!, q0, t0, tmax, abstol, cache, params; maxsteps,
-                        reltol, minstepsize, maxstepsize, copy_solution=Val(false))
-end
-
-function taylorinteg!(
-    dense::Val{D},
-    f!::F,
-    q0::Array{U,1},
-    t0::T,
-    tmax::T,
-    abstol::T,
-    cache::VectorCache,
-    params;
-    maxsteps::Int = 500,
-    reltol::T = zero(T),
-    minstepsize::T = zero(T),
-    maxstepsize::T = T(Inf),
-    copy_solution::Val = Val(true)
-) where {F,T<:Real,U<:Number,D}
-
-    (; tv, xv, psol, xaux, t, x, dx, rv, parse_eqs) = cache
-
-    # Initial conditions
-    x0 = _stored_state(q0)
-    update_cache!(cache, t0, x0)
-    @inbounds tv[1] = t0
-    _store_state_column!(xv, 1, q0)
-    sign_tstep = copysign(1, tmax - t0)
-
-    # Integration
-    nsteps = 1
-    while sign_tstep * t0 < sign_tstep * tmax
-        δt = taylorstep!(parse_eqs, f!, t, x, dx, xaux, abstol, params, rv, reltol,
-                         minstepsize, maxstepsize) # δt is positive!
-        # Below, δt has the proper sign according to the direction of the integration
-        if iszero(δt)
-            @warn("""The step-size is zero; aborting integration.""")
-            break
-        end
-        δt = _exact_step(t0, sign_tstep * δt, tmax, sign_tstep)
-        if iszero(δt)
-            @warn("""The step-size is below the resolution of the time variable; aborting integration.""")
-            break
-        end
-        evaluate!(x, δt, x0) # new initial condition
-        set_psol!(dense, psol, nsteps, x) # Store the Taylor polynomial solution
-        t0 += δt
-        update_cache!(cache, t0, x0)
-        nsteps += 1
-        @inbounds tv[nsteps] = t0
-        _store_state_column!(xv, nsteps, x0)
-        if nsteps > maxsteps
-            @warn("""
-            Maximum number of integration steps reached; exiting.
-            """)
-            break
-        end
-    end
-
-    return build_solution(copy_solution, tv, xv, psol, nsteps)
+    cache = init_cache(output, t0, q0, maxsteps, order, f, params; parse_eqs)
+    return taylorinteg!(output, f, q0, t0, tmax, abstol, cache, params; maxsteps,
+                        g, eventorder, newtoniter, nrabstol, reltol, minstepsize,
+                        maxstepsize, copy_solution=Val(false))
 end
 
 @doc doc"""
@@ -422,6 +232,23 @@ Currently, the recognized keyword arguments are:
 - `parse_eqs[=true]`: use the specialized method of `jetcoeffs!` created
     with [`@taylorize`](@ref).
 - `dense[=true]`: output the Taylor polynomial expansion at each time step.
+- `g[=nothing]`: event function for root finding with vector initial conditions.
+- `eventorder[=0]`: order of the derivative of the event function whose roots are computed.
+- `newtoniter[=10]`: maximum number of Newton-Raphson iterations per detected root.
+- `nrabstol[=eps(T)]`: allowed tolerance for the Newton-Raphson process, where
+    `T` is the type of `abstol` after promotion.
+
+For root finding, the function `g(dx, x, params, t)` returns a tuple
+`(cond1, cond2)`, where `cond1` is a `Bool` and `cond2` is a `Taylor1`.
+If `cond1` is `true` at both ends of a step and `cond2` changes sign,
+`taylorinteg` finds the crossing using a Newton-Raphson process. With
+`eventorder=n`, it searches for the roots of the `n`-th derivative of `cond2`.
+The fields `tevents`, `xevents` and `gresids` of the solution contain the
+times, states and residuals at the crossings, respectively.
+
+A root within machine precision of the final time, relative to the length of
+the integration interval, is treated as an endpoint. At most one crossing per
+step is detected. Decrease `maxstepsize` if several crossings may occur within a step.
 
 ## Examples
 
@@ -453,7 +280,10 @@ end
 
 sol = taylorinteg(f!, [3, 3], 0.0, 0.3, 25, 1.0e-20, maxsteps=100 )
 
-sol = taylorinteg(f!, [3, 3], 0.0, 0.3, 25, 1.0e-20, maxsteps=100, dense=true )
+# Find the times at which the first component reaches 6.
+g(dx, x, p, t) = (true, x[1] - 6)
+sol = taylorinteg(f!, [3, 3], 0.0, 0.3, 25, 1.0e-20; g)
+sol.tevents
 ```
 
 """ taylorinteg
@@ -469,160 +299,168 @@ or `x0::Vector{T}` at time `t0`.
 
 The method returns a `TaylorSolution` whose field `x` represents the computed values of
 the dependent variable(s), evaluated *only* at the times specified by
-the range `trange`.
+the range `trange`. With the keyword argument `g`, the search for crossings
+is performed at each integration step, independently of `trange`.
 
 ## Examples
 
 ```julia
 sol = taylorinteg(f, 3, 0.0:0.001:0.3, 25, 1.0e-20, maxsteps=100 )
 
-sol = taylorinteg(f!, [3, 3], 0.0:0.001:0.3, 25, 1.0e-20, maxsteps=100 );
+sol = taylorinteg(f!, [3, 3], 0.0:0.001:0.3, 25, 1.0e-20; g, maxsteps=100 );
 
 ```
 
 """
 function taylorinteg(
     f,
-    x0::U,
+    q0::Union{U,Vector{U}},
     trange::AbstractVector{T},
     order::Int,
-    abstol::T,
+    abstol::V,
     params = nothing;
     maxsteps::Int = 500,
     parse_eqs::Bool = true,
-    reltol::T = zero(T),
-    minstepsize::T = zero(T),
-    maxstepsize::T = T(Inf)
-) where {T<:Real,U<:Number}
+    g::G = nothing,
+    eventorder::Int = 0,
+    newtoniter::Int = 10,
+    nrabstol::Union{Nothing,Real} = nothing,
+    reltol::V = zero(V),
+    minstepsize::V = zero(V),
+    maxstepsize::V = V(Inf)
+) where {G,U<:Number,T<:Real,V<:Real}
 
-    # Check if trange is increasingly or decreasingly sorted
-    @assert (issorted(trange) || issorted(trange, rev = true)) "`trange` or `reverse(trange)` must be sorted"
-
-    # Allocation
-    cache = init_cache(Val(false), trange, x0, maxsteps, order, f, params; parse_eqs)
-
-    return taylorinteg!(f, x0, trange, abstol, cache, params; maxsteps, reltol,
-                        minstepsize, maxstepsize, copy_solution=Val(false))
-end
-
-function taylorinteg!(
-    f::F,
-    x0::U,
-    trange::AbstractVector{T},
-    abstol::T,
-    cache::ScalarCache,
-    params;
-    maxsteps::Int = 500,
-    reltol::T = zero(T),
-    minstepsize::T = zero(T),
-    maxstepsize::T = T(Inf),
-    copy_solution::Val = Val(true)
-) where {F,T<:Real,U<:Number}
-
-    (; xv, t, x, rv, parse_eqs) = cache
-
-    # Initial conditions
-    @inbounds t0, t1, tmax = trange[1], trange[2], trange[end]
-    update_cache!(cache, t0, x0)
-    sign_tstep = copysign(1, tmax - t0)
-    @inbounds xv[1] = x0
-
-    # Integration
-    iter = 2
-    nsteps = 1
-    while sign_tstep * t0 < sign_tstep * tmax
-        δt = taylorstep!(parse_eqs, f, t, x, abstol, params, rv, reltol,
-                         minstepsize, maxstepsize)# δt is positive!
-        # Below, δt has the proper sign according to the direction of the integration
-        if iszero(δt)
-            @warn("""The step-size is zero; aborting integration.""")
-            break
-        end
-        δt = _exact_step(t0, sign_tstep * δt, tmax, sign_tstep)
-        if iszero(δt)
-            @warn("""The step-size is below the resolution of the time variable; aborting integration.""")
-            break
-        end
-        x0 = evaluate(x, δt) # new initial condition
-        tnext = t0 + δt
-        # Evaluate solution at times within convergence radius
-        while sign_tstep * t1 < sign_tstep * tnext
-            x1 = evaluate(x, t1 - t0)
-            @inbounds xv[iter] = x1
-            iter += 1
-            @inbounds t1 = trange[iter]
-        end
-        if δt == tmax - t0
-            @inbounds xv[iter] = x0
-            break
-        end
-        t0 = tnext
-        update_cache!(cache, t0, x0)
-        nsteps += 1
-        if nsteps > maxsteps
-            @warn("""
-            Maximum number of integration steps reached; exiting.
-            """)
-            break
-        end
+    # Root finding also accepts, e.g., trange = Real[0f0, 1.0] with abstol::Float64.
+    # Keep the prescribed times in this case.
+    promote_times = isnothing(g) ? T !== V : !(abstol isa T)
+    if U <: Integer || promote_times
+        t0, abstol, reltol, minstepsize, maxstepsize, _ = promote(
+            first(trange), abstol, reltol, minstepsize, maxstepsize, one(Float64))
+        q0 = _promote_state(q0, t0)
+        trange = trange .* one(t0)
     end
-    return build_solution(copy_solution, trange, xv)
-end
-
-function taylorinteg(
-    f!,
-    q0::Vector{U},
-    trange::AbstractVector{T},
-    order::Int,
-    abstol::T,
-    params = nothing;
-    maxsteps::Int = 500,
-    parse_eqs::Bool = true,
-    reltol::T = zero(T),
-    minstepsize::T = zero(T),
-    maxstepsize::T = T(Inf)
-) where {T<:Real,U<:Number}
 
     # Check if trange is increasingly or decreasingly sorted
     @assert (issorted(trange) || issorted(trange, rev = true)) "`trange` or `reverse(trange)` must be sorted"
 
     # Allocation
     q0 = _common_order(q0)
-    cache = init_cache(Val(false), trange, q0, maxsteps, order, f!, params; parse_eqs)
+    cache = init_cache(TimeRangeOutput(trange), q0, maxsteps, order, f, params; parse_eqs)
+    return taylorinteg!(f, q0, trange, abstol, cache, params; maxsteps,
+                        g, eventorder, newtoniter, nrabstol, reltol, minstepsize,
+                        maxstepsize, copy_solution=Val(false))
+end
 
-    return taylorinteg!(f!, q0, trange, abstol, cache, params; maxsteps, reltol,
-                        minstepsize, maxstepsize, copy_solution=Val(false))
+"""
+    _working_state!(::ScalarCache, output, x0::Number)
+    _working_state!(cache::VectorCache, ::AbstractStepOutput, q0::Vector)
+    _working_state!(cache::VectorTRangeCache, ::TimeRangeOutput, q0::Vector)
+
+For one dependent variable, return `(x0, nothing)`. For several dependent
+variables, copy the initial conditions `q0` into `cache.x0` and return
+`(cache.x0, nothing)` or `(cache.x0, cache.x1)`. The auxiliary vector
+`cache.x1` is used to evaluate the solution at the times specified by `trange`.
+"""
+function _working_state!(cache::ScalarCache, output, x0::Number)
+    if output isa AbstractStepOutput && cache.borrowed_times
+        throw(ArgumentError("Expected a range of output times"))
+    end
+    return x0, nothing
+end
+function _working_state!(cache::VectorCache, ::AbstractStepOutput, q0::Vector)
+    # Specify the type of x0 here to keep the type parameters of VectorCache.
+    x0 = cache.x0::typeof(q0)
+    return _copy_state!(x0, q0), nothing
+end
+_working_state!(cache::VectorTRangeCache, ::TimeRangeOutput, q0::Vector) =
+    (_copy_state!(cache.x0, q0), cache.x1)
+
+"""
+    _evaluate_step!(x::Taylor1, δt, dest)
+    _evaluate_step!(x::Vector, δt, dest)
+
+Evaluate the Taylor expansion(s) `x` at `δt`. For one dependent variable,
+return `evaluate(x, δt)`. For several dependent variables, store the result
+in the preallocated vector `dest` and return it.
+"""
+_evaluate_step!(x::Taylor1, δt, dest) = evaluate(x, δt)
+
+function _evaluate_step!(x::Vector, δt, dest)
+    evaluate!(x, δt, dest)
+    return dest
+end
+
+"""
+    _final_time(t0, tmax)
+
+Return `tmax` in the type of `t0` so that [`_exact_step`](@ref) uses the
+same type for both endpoints. Throw an `ArgumentError` if the conversion
+changes the integration interval.
+"""
+function _final_time(t0::T, tmax::Real) where {T<:Real}
+    tmax isa T && return tmax
+    tf = convert(T, tmax)
+    tf == tmax || throw(ArgumentError("The final time must be exactly representable as $T"))
+    return tf
+end
+
+# taylorinteg!
+function taylorinteg!(::Val{D}, f::F, q0, t0, tmax, abstol, cache, params; kwargs...) where {D,F}
+    return taylorinteg!(_step_output(D), f, q0, t0, tmax, abstol, cache, params; kwargs...)
 end
 
 function taylorinteg!(
-    f!::F,
-    q0::Vector{U},
+    f::F,
+    q0::Union{U,Vector{U}},
     trange::AbstractVector{T},
     abstol::T,
-    cache::VectorTRangeCache,
+    cache::Union{ScalarCache,VectorTRangeCache},
+    params;
+    kwargs...
+) where {F,T<:Real,U<:Number}
+    return taylorinteg!(TimeRangeOutput(trange), f, q0, first(trange), last(trange),
+                        abstol, cache, params; kwargs...)
+end
+
+function taylorinteg!(
+    output::AbstractOutput,
+    f::F,
+    q0::Union{U,Vector{U}},
+    t0::Real,
+    tmax::Real,
+    abstol::T,
+    cache::AbstractTaylorIntegrationCache,
     params;
     maxsteps::Int = 500,
     reltol::T = zero(T),
     minstepsize::T = zero(T),
     maxstepsize::T = T(Inf),
-    copy_solution::Val = Val(true)
-) where {F,T<:Real,U<:Number}
-
-    (; xv, xaux, x0, x1, t, x, dx, rv, parse_eqs) = cache
+    copy_solution::Val = Val(true),
+    g::G = nothing,
+    eventorder::Int = 0,
+    newtoniter::Int = 10,
+    nrabstol::Union{Nothing,Real} = nothing,
+    step_kwargs::NamedTuple = (;)
+) where {F,G,T<:Real,U<:Number}
 
     # Initial conditions
-    @inbounds t0, t1, tmax = trange[1], trange[2], trange[end]
-    sign_tstep = copysign(1, tmax - t0)
-    _copy_state!(x0, q0)
+    tmax = _final_time(t0, tmax)
+    events = if !isnothing(g)
+        tol = isnothing(nrabstol) ? eps(T) : nrabstol
+        RootFindingCache(g, cache, q0, t0, maxsteps, eventorder, newtoniter, tol)
+    end
+    x0, sample = _working_state!(cache, output, q0)
     update_cache!(cache, t0, x0)
-    _store_state_column!(xv, 1, q0)
+    init_output!(output, cache, t0, tmax, q0)
+    sign_tstep = copysign(1, tmax - t0)
 
     # Integration
-    iter = 2
     nsteps = 1
+    iter = 2 # next index in cache.xv
+    previous = nothing
     while sign_tstep * t0 < sign_tstep * tmax
-        δt = taylorstep!(parse_eqs, f!, t, x, dx, xaux, abstol, params, rv, reltol,
-                         minstepsize, maxstepsize) # δt is positive!
+        δt = taylorstep!(cache, f, abstol, params, reltol, minstepsize, maxstepsize;
+                         step_kwargs...)
         if iszero(δt)
             @warn("""The step-size is zero; aborting integration.""")
             break
@@ -633,19 +471,17 @@ function taylorinteg!(
             @warn("""The step-size is below the resolution of the time variable; aborting integration.""")
             break
         end
-        evaluate!(x, δt, x0) # new initial condition
+
+        x0 = _evaluate_step!(cache.x, δt, x0) # new initial condition
         tnext = t0 + δt
-        # Evaluate solution at times within convergence radius
-        while sign_tstep * t1 < sign_tstep * tnext
-            evaluate!(x, t1 - t0, x1)
-            _store_state_column!(xv, iter, x1)
-            iter += 1
-            @inbounds t1 = trange[iter]
+        # Several values of trange may correspond to the same integration step
+        iter, done = save_step!(output, cache, iter, t0, tnext, sign_tstep, x0, sample)
+        if !isnothing(events)
+            laststep = tnext == tmax || nsteps == maxsteps
+            previous = findroot!(events, cache, params, t0, δt, laststep, previous)
         end
-        if δt == tmax - t0
-            _store_state_column!(xv, iter, x0)
-            break
-        end
+        done && break
+
         t0 = tnext
         update_cache!(cache, t0, x0)
         nsteps += 1
@@ -657,21 +493,32 @@ function taylorinteg!(
         end
     end
 
-    return build_solution(copy_solution, trange, xv)
+    if !isnothing(events)
+        return build_solution(copy_solution, output, cache, iter - 1, events)
+    end
+    return build_solution(copy_solution, output, cache, iter - 1)
 end
 
 @doc doc"""
-    taylorinteg!(dense::Val, f, x0, t0, tmax, abstol, cache, params; kwargs...)
-    taylorinteg!(dense::Val, f!, q0, t0, tmax, abstol, cache, params; kwargs...)
+    taylorinteg!(output, f, x0, t0, tmax, abstol, cache, params; kwargs...)
+    taylorinteg!(output, f!, q0, t0, tmax, abstol, cache, params; kwargs...)
     taylorinteg!(f, x0, trange, abstol, cache, params; kwargs...)
     taylorinteg!(f!, q0, trange, abstol, cache, params; kwargs...)
-    taylorinteg!(dense::Val, f!, g, q0, t0, tmax, abstol, cache, params; kwargs...)
-    taylorinteg!(f!, g, q0, trange, abstol, cache, params; kwargs...)
 
 Integrate using a preallocated `cache`, returning a [`TaylorSolution`](@ref).
 This is the in-place, cache-mutating counterpart of [`taylorinteg`](@ref); callers
 that pass the same cache repeatedly can avoid rebuilding the working Taylor polynomials.
-The last two signatures are the root-finding variants.
+For vector initial conditions, use the keyword argument `g` for root finding
+as in [`taylorinteg`](@ref).
+
+Use `TaylorIntegration.DenseOutput()` to store the Taylor polynomials at each
+step or `TaylorIntegration.NonDenseOutput()` to save only the times and states.
+The arguments `Val(true)` and `Val(false)` are also accepted, respectively.
+With a `trange`, the solution is evaluated only at the prescribed times.
+This uses `TaylorIntegration.TimeRangeOutput(trange)` internally. If the
+integration stops early, unsaved values are set to `NaN`. If the
+initial and final times are of different types, the final time must be
+exactly representable in the type of the initial time.
 
 The keyword `copy_solution` controls whether the returned solution owns its
 storage:
@@ -685,156 +532,3 @@ storage:
 Use [`taylorinteg`](@ref) for one-shot runs; it creates a private cache
 and uses `copy_solution=Val(false)` internally to minimize allocations.
 """ taylorinteg!
-
-
-# Generic functions
-for R in (:Number, :Integer)
-    @eval begin
-
-        function taylorinteg(
-            f,
-            xx0::S,
-            tt0::T,
-            ttmax::U,
-            order::Int,
-            aabstol::V,
-            params = nothing;
-            dense::Bool = true,
-            maxsteps::Int = 500,
-            parse_eqs::Bool = true,
-            reltol::V = zero(V),
-            minstepsize::V = zero(V),
-            maxstepsize::V = V(Inf)
-        ) where {S<:$R,T<:Real,U<:Real,V<:Real}
-
-            # In order to handle mixed input types, we promote types before integrating:
-            t0, tmax, abstol, rreltol, rminstepsize, rmaxstepsize, _ = promote(tt0, ttmax, aabstol,
-                reltol, minstepsize, maxstepsize, one(Float64))
-            x0, _ = promote(xx0, t0)
-
-            return taylorinteg(
-                f,
-                x0,
-                t0,
-                tmax,
-                order,
-                abstol,
-                params,
-                dense = dense,
-                maxsteps = maxsteps,
-                parse_eqs = parse_eqs,
-                reltol = rreltol,
-                minstepsize = rminstepsize,
-                maxstepsize = rmaxstepsize
-            )
-        end
-
-        function taylorinteg(
-            f,
-            q0::Array{S,1},
-            tt0::T,
-            ttmax::U,
-            order::Int,
-            aabstol::V,
-            params = nothing;
-            dense::Bool = true,
-            maxsteps::Int = 500,
-            parse_eqs::Bool = true,
-            reltol::V = zero(V),
-            minstepsize::V = zero(V),
-            maxstepsize::V = V(Inf)
-        ) where {S<:$R,T<:Real,U<:Real,V<:Real}
-
-            #promote to common type before integrating:
-            t0, tmax, abstol, rreltol, rminstepsize, rmaxstepsize, _ = promote(tt0, ttmax, aabstol,
-                reltol, minstepsize, maxstepsize, one(Float64))
-            elq0, _ = promote(q0[1], t0)
-            #convert the elements of q0 to the common, promoted type:
-            q0_ = convert(Array{typeof(elq0)}, q0)
-
-            return taylorinteg(
-                f,
-                q0_,
-                t0,
-                tmax,
-                order,
-                abstol,
-                params,
-                dense = dense,
-                maxsteps = maxsteps,
-                parse_eqs = parse_eqs,
-                reltol = rreltol,
-                minstepsize = rminstepsize,
-                maxstepsize = rmaxstepsize
-            )
-        end
-
-        function taylorinteg(
-            f,
-            xx0::S,
-            trange::AbstractVector{T},
-            order::Int,
-            aabstol::U,
-            params = nothing;
-            maxsteps::Int = 500,
-            parse_eqs::Bool = true,
-            reltol::U = zero(U),
-            minstepsize::U = zero(U),
-            maxstepsize::U = U(Inf)
-        ) where {S<:$R,T<:Real,U<:Real}
-
-            t0, abstol, rreltol, rminstepsize, rmaxstepsize, _ = promote(trange[1], aabstol,
-                reltol, minstepsize, maxstepsize, one(Float64))
-            x0, _ = promote(xx0, t0)
-
-            return taylorinteg(
-                f,
-                x0,
-                trange .* one(t0),
-                order,
-                abstol,
-                params,
-                maxsteps = maxsteps,
-                parse_eqs = parse_eqs,
-                reltol = rreltol,
-                minstepsize = rminstepsize,
-                maxstepsize = rmaxstepsize
-            )
-        end
-
-        function taylorinteg(
-            f,
-            q0::Array{S,1},
-            trange::AbstractVector{T},
-            order::Int,
-            aabstol::U,
-            params = nothing;
-            maxsteps::Int = 500,
-            parse_eqs::Bool = true,
-            reltol::U = zero(U),
-            minstepsize::U = zero(U),
-            maxstepsize::U = U(Inf)
-        ) where {S<:$R,T<:Real,U<:Real}
-
-            t0, abstol, rreltol, rminstepsize, rmaxstepsize, _ = promote(trange[1], aabstol,
-                reltol, minstepsize, maxstepsize, one(Float64))
-            elq0, _ = promote(q0[1], t0)
-            q0_ = convert(Array{typeof(elq0)}, q0)
-
-            return taylorinteg(
-                f,
-                q0_,
-                trange .* one(t0),
-                order,
-                abstol,
-                params,
-                maxsteps = maxsteps,
-                parse_eqs = parse_eqs,
-                reltol = rreltol,
-                minstepsize = rminstepsize,
-                maxstepsize = rmaxstepsize
-            )
-        end
-
-    end
-end

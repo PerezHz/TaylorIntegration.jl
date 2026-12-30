@@ -19,6 +19,13 @@ xaux(c::AbstractVectorCache) = c.xaux
 
 # ScalarCache
 
+"""
+    ScalarCache(tv, xv, psol, t, x, rv, parse_eqs)
+
+Initialize the cache for one dependent variable using `tv` to store the
+time at each step. For output at prescribed times, use [`init_cache`](@ref)
+with `TimeRangeOutput(trange)` instead.
+"""
 struct ScalarCache{TV,XV,PSOL,T,X,RV,PARSE_EQS} <: AbstractTaylorIntegrationCache
     tv::TV
     xv::XV
@@ -27,10 +34,23 @@ struct ScalarCache{TV,XV,PSOL,T,X,RV,PARSE_EQS} <: AbstractTaylorIntegrationCach
     x::X
     rv::RV
     parse_eqs::PARSE_EQS
+    # The prescribed times belong to the caller and must not be overwritten.
+    borrowed_times::Bool
+end
+
+function (C::Type{<:ScalarCache})(tv, xv, psol, t, x, rv, parse_eqs)
+    return C(tv, xv, psol, t, x, rv, parse_eqs, false)
 end
 
 # VectorCache
 
+"""
+    VectorCache(tv, xv, psol, xaux, t, x, dx, rv, parse_eqs)
+
+Initialize the cache for several dependent variables, allocating the auxiliary
+vector `x0` with the same element type and number of components as a column
+of `xv`.
+"""
 struct VectorCache{TV,XV,PSOL,XAUX,T,X,DX,RV,PARSE_EQS} <: AbstractVectorCache
     tv::TV
     xv::XV
@@ -41,6 +61,14 @@ struct VectorCache{TV,XV,PSOL,XAUX,T,X,DX,RV,PARSE_EQS} <: AbstractVectorCache
     dx::DX
     rv::RV
     parse_eqs::PARSE_EQS
+    x0::Vector
+end
+
+function (C::Type{<:VectorCache})(tv, xv, psol, xaux, t, x, dx, rv, parse_eqs)
+    # If the type parameters are given, convert xv before allocating x0.
+    xv = convert(fieldtype(C, :xv), xv)
+    x0 = Vector{eltype(xv)}(undef, size(xv, 1))
+    return C(tv, xv, psol, xaux, t, x, dx, rv, parse_eqs, x0)
 end
 
 # VectorTRangeCache
@@ -58,6 +86,9 @@ struct VectorTRangeCache{TV,XV,PSOL,XAUX,X0,X1,T,X,DX,RV,PARSE_EQS} <: AbstractV
     rv::RV
     parse_eqs::PARSE_EQS
 end
+
+"""Abstract type for the integration caches of [`lyap_taylorinteg`](@ref)."""
+abstract type AbstractLyapunovCache <: AbstractVectorCache end
 
 # LyapunovSpectrumCache
 
@@ -85,7 +116,7 @@ struct LyapunovSpectrumCache{
     DVARS,
     RV,
     PARSE_EQS,
-} <: AbstractVectorCache
+} <: AbstractLyapunovCache
     tv::TV
     xv::XV
     psol::PSOL
@@ -138,7 +169,7 @@ struct LyapunovSpectrumTRangeCache{
     DVARS,
     RV,
     PARSE_EQS,
-} <: AbstractVectorCache
+} <: AbstractLyapunovCache
     tv::TV
     xv::XV
     psol::PSOL
@@ -269,35 +300,34 @@ end
 
 # init_cache
 
-function init_cache(
-    dense::Val{D},
-    t0::T,
-    x0::U,
-    maxsteps::Int,
-    order::Int,
-    f,
-    params = nothing;
-    parse_eqs::Bool = true,
-) where {D,U,T}
-    # Initialize the Taylor1 expansions
-    t, x = init_expansions(t0, x0, order)
-    # Determine if specialized jetcoeffs! method exists
-    parse_eqs, rv = _determine_parsing!(parse_eqs, f, t, x, params)
-    # Initialize cache
-    return ScalarCache(
-        Array{T}(undef, maxsteps + 1),
-        Array{U}(undef, maxsteps + 1),
-        init_psol(dense, maxsteps, 1, x),
-        t,
-        x,
-        rv,
-        _parse_eqs_val(parse_eqs),
-    )
-end
+"""
+    init_cache(output, t0, x0, maxsteps, order, f, params[=nothing]; parse_eqs=true)
+    init_cache(output, t0, q0, maxsteps, order, f!, params[=nothing]; parse_eqs=true)
+    init_cache(output::TimeRangeOutput, x0, maxsteps, order, f, params[=nothing]; parse_eqs=true)
+    init_cache(output::TimeRangeOutput, q0, maxsteps, order, f!, params[=nothing]; parse_eqs=true)
+    init_cache(dense::Val, t0, args...; kwargs...)
+    init_cache(::Val{false}, trange::AbstractVector, args...; kwargs...)
+
+Initialize the Taylor expansions and the auxiliary arrays needed by
+[`taylorinteg!`](@ref) for one or several dependent variables.
+
+For `DenseOutput()` and `NonDenseOutput()`, allocate storage for the initial
+conditions and at most `maxsteps` integration steps. For
+`TimeRangeOutput(trange)`, the initial time is `first(trange)` and the
+solution is stored only at the times specified by `trange`.
+
+The arguments `Val(true)` and `Val(false)` are also accepted for dense and
+non-dense output, respectively. A call with `Val(false), trange` is
+equivalent to a call with `TimeRangeOutput(trange)`.
+"""
+init_cache(::Val{D}, t0, args...; kwargs...) where {D} =
+    init_cache(_step_output(D), t0, args...; kwargs...)
+init_cache(::Val{false}, trange::AbstractVector, args...; kwargs...) =
+    init_cache(TimeRangeOutput(trange), args...; kwargs...)
 
 function init_cache(
-    ::Val{false},
-    trange::AbstractVector{T},
+    output::AbstractStepOutput,
+    t0::T,
     x0::U,
     maxsteps::Int,
     order::Int,
@@ -306,7 +336,33 @@ function init_cache(
     parse_eqs::Bool = true,
 ) where {U,T}
     # Initialize the Taylor1 expansions
-    t0 = trange[1]
+    t, x = init_expansions(t0, x0, order)
+    # Determine if specialized jetcoeffs! method exists
+    parse_eqs, rv = _determine_parsing!(parse_eqs, f, t, x, params)
+    # Initialize cache
+    return ScalarCache(
+        Array{T}(undef, maxsteps + 1),
+        Array{U}(undef, maxsteps + 1),
+        init_psol(output, maxsteps, 1, x),
+        t,
+        x,
+        rv,
+        _parse_eqs_val(parse_eqs),
+    )
+end
+
+function init_cache(
+    output::TimeRangeOutput{<:AbstractVector{T}},
+    x0::U,
+    maxsteps::Int,
+    order::Int,
+    f,
+    params = nothing;
+    parse_eqs::Bool = true,
+) where {U,T}
+    # Initialize the Taylor1 expansions
+    trange = output.trange
+    t0 = first(trange)
     t, x = init_expansions(t0, x0, order)
     # Determine if specialized jetcoeffs! method exists
     parse_eqs, rv = _determine_parsing!(parse_eqs, f, t, x, params)
@@ -315,26 +371,27 @@ function init_cache(
     cache = ScalarCache(
         trange,
         Array{U}(undef, nn),
-        init_psol(Val(false), maxsteps, 1, x),
+        init_psol(output, maxsteps, 1, x),
         t,
         x,
         rv,
         _parse_eqs_val(parse_eqs),
+        true,
     )
     fill!(cache.xv, T(NaN))
     return cache
 end
 
 function init_cache(
-    dense::Val{D},
+    output::AbstractStepOutput,
     t0::T,
     q0::Vector{U},
     maxsteps::Int,
     order::Int,
-    f!,
+    f!::F,
     params = nothing;
     parse_eqs::Bool = true,
-) where {D,U,T}
+) where {U,T,F}
     # Initialize the vector of Taylor1 expansions
     t, x, dx = init_expansions(t0, q0, order)
     # Determine if specialized jetcoeffs! method exists
@@ -344,7 +401,7 @@ function init_cache(
     return VectorCache(
         Array{T}(undef, maxsteps + 1),
         Array{U}(undef, dof, maxsteps + 1),
-        init_psol(dense, maxsteps, dof, x),
+        init_psol(output, maxsteps, dof, x),
         Array{Taylor1{U}}(undef, dof),
         t,
         x,
@@ -355,8 +412,7 @@ function init_cache(
 end
 
 function init_cache(
-    ::Val{false},
-    trange::AbstractVector{T},
+    output::TimeRangeOutput{<:AbstractVector{T}},
     q0::Vector{U},
     maxsteps::Int,
     order::Int,
@@ -365,7 +421,8 @@ function init_cache(
     parse_eqs::Bool = true,
 ) where {U,T}
     # Initialize the vector of Taylor1 expansions
-    t0 = trange[1]
+    trange = output.trange
+    t0 = first(trange)
     t, x, dx = init_expansions(t0, q0, order)
     # Determine if specialized jetcoeffs! method exists
     parse_eqs, rv = _determine_parsing!(parse_eqs, f!, t, x, dx, params)
@@ -382,7 +439,7 @@ function init_cache(
     return VectorTRangeCache(
         trange,
         xv,
-        init_psol(Val(false), maxsteps, dof, x),
+        init_psol(output, maxsteps, dof, x),
         Array{Taylor1{U}}(undef, dof),
         x0,
         zero.(q0),
@@ -394,116 +451,83 @@ function init_cache(
     )
 end
 
-# The identity matrix for the variational equations must have the same
-# polynomial order as the initial conditions.
-function _initial_variations(q0)
-    return [i == j ? one(q0[i]) : zero(q0[i]) for i in eachindex(q0), j in eachindex(q0)]
+"""
+    _init_variations!(x0, jt, q0)
+
+Copy the initial conditions and set the initial matrix of variations to
+the identity, retaining the order of the Taylor expansions in `q0`.
+"""
+function _init_variations!(x0, jt, q0)
+    _copy_state!(view(x0, 1:length(q0)), q0)
+    for j in axes(jt, 2), i in axes(jt, 1)
+        jt[i, j] = i == j ? one(q0[i]) : zero(q0[i])
+    end
+    copyto!(x0, length(q0) + 1, jt, 1, length(jt))
+    return nothing
 end
 
+"""
+    init_cache_lyap(t0, q0, maxsteps, order, f!, params[=nothing]; parse_eqs=true)
+    init_cache_lyap(trange, q0, maxsteps, order, f!, params[=nothing]; parse_eqs=true)
+
+Initialize the cache for [`lyap_taylorinteg`](@ref). The first `length(q0)`
+Taylor expansions correspond to the trajectory and the remaining ones to
+the solution of the variational equations.
+"""
 function init_cache_lyap(
-    t0::T,
+    times,
     q0::Vector{U},
     maxsteps::Int,
     order::Int,
     f!,
     params = nothing;
     parse_eqs::Bool = true,
-) where {U,T}
+) where {U}
     # Initialize the vector of Taylor1 expansions
     dof = length(q0)
-    jt = _initial_variations(q0)
-    x0 = similar(q0, dof + dof * dof)
-    _copy_state!(x0, q0)
-    @views x0[dof+1:end] .= jt[:]
+    jt = Matrix{U}(undef, dof, dof)
+    x0 = similar(q0, dof + length(jt))
+    _init_variations!(x0, jt, q0)
+    t0 = times isa AbstractVector ? first(times) : times
     t, x, dx = init_expansions(t0, x0, order)
-    # Determine if specialized jetcoeffs! method exists
     parse_eqs, rv =
         _determine_parsing!(parse_eqs, f!, t, view(x, 1:dof), view(dx, 1:dof), params)
-    # Initialize cache
-    nx0 = length(x0)
-    dvars = Array{TaylorN{Taylor1{U}}}(undef, dof)
-    cache = LyapunovSpectrumCache(
-        Array{T}(undef, maxsteps + 1),
-        Array{U}(undef, dof, maxsteps + 1),
-        nothing,
-        Array{Taylor1{U}}(undef, nx0),
-        x0,
-        Array{U}(undef, dof, maxsteps + 1),
-        similar(q0),
-        Array{TaylorN{Taylor1{U}}}(undef, dof),
-        Array{TaylorN{Taylor1{U}}}(undef, dof),
-        Array{Taylor1{U}}(undef, dof, dof),
-        Array{Taylor1{U}}(undef, dof, dof, dof),
-        Array{U}(undef, dof, dof),
-        Array{U}(undef, dof, dof),
-        Array{U}(undef, dof),
-        Array{U}(undef, dof),
-        Array{U}(undef, dof),
-        t,
-        x,
-        dx,
-        jt,
-        dvars,
-        rv,
-        _parse_eqs_val(parse_eqs),
-    )
-    fill!(cache.jac, zero(x[1]))
-    return cache
-end
 
-function init_cache_lyap(
-    trange::AbstractVector{T},
-    q0::Vector{U},
-    maxsteps::Int,
-    order::Int,
-    f!,
-    params = nothing;
-    parse_eqs::Bool = true,
-) where {U,T}
-    # Initialize the vector of Taylor1 expansions
-    t0 = trange[1]
-    dof = length(q0)
-    jt = _initial_variations(q0)
-    x0 = similar(q0, dof + dof * dof)
-    _copy_state!(x0, q0)
-    @views x0[dof+1:end] .= jt[:]
-    t, x, dx = init_expansions(t0, x0, order)
-    # Determine if specialized jetcoeffs! method exists
-    parse_eqs, rv =
-        _determine_parsing!(parse_eqs, f!, t, view(x, 1:dof), view(dx, 1:dof), params)
-    # Initialize cache
-    nn = length(trange)
-    nx0 = length(x0)
-    dvars = Array{TaylorN{Taylor1{U}}}(undef, dof)
-    cache = LyapunovSpectrumTRangeCache(
-        trange,
-        Array{U}(undef, dof, nn),
-        nothing,
-        Array{Taylor1{U}}(undef, nx0),
-        x0,
-        zero.(q0),
-        Array{U}(undef, dof, nn),
+    # The trajectory and the Lyapunov spectrum are saved at the same times.
+    tv = times isa AbstractVector ? times : Vector{typeof(t0)}(undef, maxsteps + 1)
+    xv = Matrix{U}(undef, dof, length(tv))
+    jac = [zero(x[1]) for _ in 1:dof, _ in 1:dof]
+    # Only the first dof entries of xaux are needed by jetcoeffs!.
+    # Keep the original entries of jac for subsequent integrations.
+    xaux = similar(x)
+    copyto!(xaux, dof + 1, jac, 1, length(jac))
+    aux = (
+        similar(xv),
         similar(q0),
-        Array{TaylorN{Taylor1{U}}}(undef, dof),
-        Array{TaylorN{Taylor1{U}}}(undef, dof),
-        Array{Taylor1{U}}(undef, dof, dof),
+        Vector{TaylorN{Taylor1{U}}}(undef, dof),
+        Vector{TaylorN{Taylor1{U}}}(undef, dof),
+        jac,
         Array{Taylor1{U}}(undef, dof, dof, dof),
-        Array{U}(undef, dof, dof),
-        Array{U}(undef, dof, dof),
-        Array{U}(undef, dof),
-        Array{U}(undef, dof),
-        Array{U}(undef, dof),
+        similar(jt),
+        similar(jt),
+        similar(q0),
+        similar(q0),
+        similar(q0),
         t,
         x,
         dx,
         jt,
-        dvars,
+        Vector{TaylorN{Taylor1{U}}}(undef, dof),
         rv,
         _parse_eqs_val(parse_eqs),
     )
-    fill!(cache.xv, U(NaN))
-    fill!(cache.λ, U(NaN))
-    return cache
+    if times isa AbstractVector
+        cache = LyapunovSpectrumTRangeCache(tv, xv, nothing, xaux, x0, zero.(q0), aux...)
+        fill!(cache.xv, U(NaN))
+        fill!(cache.λ, U(NaN))
+        return cache
+    end
+    return LyapunovSpectrumCache(tv, xv, nothing, xaux, x0, aux...)
 end
 
 """

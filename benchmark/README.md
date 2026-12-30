@@ -6,8 +6,9 @@
 | group | what it measures |
 |---|---|
 | `Kepler` | parsed; dense; `trange`; in-place (isolates the integration loop) |
-| `Scalar` | parsed, not parsed and no macro |
-| `Pendulum` (root finding), `Lyapunov` | the other integrators (parsed) |
+| `Scalar` | parsed, unparsed and no macro, including `trange` and in-place integration |
+| `Pendulum` | root finding with step and `trange` output, including preallocated solves and an unparsed 64-variable problem with no crossings |
+| `Lyapunov` | Lyapunov spectrum of the Lorenz system (parsed), including preallocated solves with step and `trange` output and a single-step solve |
 | `JetTransport` | parsed pendulum and unparsed equations with explicit time dependence |
 | `Overhead` | per-call costs: cache construction, `_determine_parsing!`, `_exact_step` |
 | `Interface` | native vs. common interface (needs `OrdinaryDiffEqCore` and `SciMLBase`) |
