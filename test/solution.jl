@@ -322,6 +322,41 @@ import Logging: Warn
     @test sol_kepler2.p != sol_kepler1_p_snapshot
 end
 
+@testset "Scalar and vector `taylorstep!` with a named tuple" begin
+    local TI = TaylorIntegration
+    @taylorize step_scalar(x, p, t) = p * x
+    @taylorize function step_vector!(dx, x, p, t)
+        dx[1] = p * x[2]
+        dx[2] = -x[1]
+        return nothing
+    end
+    p = 2.0
+    abstol = 1e-16
+    for (f, q0) in ((step_scalar, 1.0), (step_vector!, [1.0, 0.5]))
+        for parse_eqs in (false, true)
+            cache = TI.init_cache(Val(false), 0.0, q0, 3, 12, f, p; parse_eqs)
+            @test cache.parse_eqs === Val(parse_eqs)
+            (; t, x, rv) = cache
+            if q0 isa Number
+                step = (; t, x, rv, parse_eqs = cache.parse_eqs)
+            else
+                (; dx, xaux) = cache
+                step = (; t, x, dx, xaux, rv, parse_eqs = cache.parse_eqs)
+            end
+            reference = TI.init_cache(TI.NonDenseOutput(), 0.0, q0, 3, 12, f, p; parse_eqs)
+            # The relative tolerance and both step size bounds are optional.
+            for opts in ((), (1e-10,), (1e-10, 0.5), (1e-10, 0.0, 0.001))
+                expected = TI.taylorstep!(reference, f, abstol, p, opts...)
+                @test (@inferred TI.taylorstep!(step, f, abstol, p, opts...)) == expected
+                @test x == reference.x
+                if q0 isa Vector
+                    @test dx == reference.dx
+                end
+            end
+        end
+    end
+end
+
 @testset "Scalar and vector output at integration steps and prescribed times" begin
     local TI = TaylorIntegration
     f(x, p, t) = 2t

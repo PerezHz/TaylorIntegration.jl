@@ -17,9 +17,6 @@ Use the `cache` returned by [`init_cache`](@ref). If the Taylor expansions and
 auxiliary arrays are already available, `cache` may also be the named tuple
 `(; t, x, rv, parse_eqs)` for one dependent variable or
 `(; t, x, dx, xaux, rv, parse_eqs)` for several dependent variables.
-The methods with `parse_eqs` as the first argument are deprecated. For example,
-replace `taylorstep!(parse_eqs, f!, t, x, dx, xaux, abstol, params, rv)` with
-`taylorstep!(cache, f!, abstol, params)`.
 
 The time step is computed by [`stepsize`](@ref) using the absolute and
 relative tolerances `abstol` and `reltol`, respectively, and is bounded

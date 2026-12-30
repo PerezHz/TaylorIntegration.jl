@@ -235,9 +235,7 @@ end
 Compute the Taylor coefficients of the trajectory and the variational
 equations and return the positive step size for the integration. The
 Jacobian is computed by automatic differentiation unless `jacobianfunc!`
-is supplied. The method `lyap_taylorstep!` with `parse_eqs` as the first
-argument is deprecated. Use `taylorstep!(cache, f!, abstol, params; jacobianfunc!)`
-instead.
+is supplied.
 
 Use the cache returned by [`init_cache_lyap`](@ref). If the Taylor expansions
 and auxiliary arrays are already available, `cache` may also be the named

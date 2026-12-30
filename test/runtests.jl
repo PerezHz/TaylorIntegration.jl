@@ -2,7 +2,6 @@
 
 testfiles = (
     "solution.jl",
-    "deprecated.jl",
     "one_ode.jl",
     "many_ode.jl",
     "complex.jl",

@@ -6,6 +6,22 @@ using Test
 using Logging
 import Logging: Warn
 
+@testset "Lyapunov spectrum with `copy_solution = Val(false)`" begin
+    t = [0.0, 0.5, 1.0]
+    x = [1.0 2.0 3.0; 4.0 5.0 6.0]
+    λ = x .- 1
+    for opts in ((), (2,))
+        n = isempty(opts) ? length(t) : only(opts)
+        sol = @inferred TaylorIntegration.build_solution(Val(false), t, x, λ, opts...)
+        @test sol.t == t[1:n]
+        @test sol.x == transpose(x[:, 1:n])
+        @test sol.λ == transpose(λ[:, 1:n])
+        @test Base.mightalias(sol.t, t)
+        @test Base.mightalias(sol.x, x)
+        @test Base.mightalias(sol.λ, λ)
+    end
+end
+
 @testset "Testing `lyapunov.jl`" begin
 
     max_iters_reached() = "Maximum number of integration steps reached; exiting.\n"
@@ -226,30 +242,20 @@ import Logging: Warn
                 @test cache isa TI.AbstractLyapunovCache
                 @test cache.parse_eqs === Val(parse_eqs)
                 (; t, x, dx, xaux, δx, dδx, jac, dvars, varsaux, rv) = cache
-                # The previous positional method required initialized variations.
-                cache.dvars[1] = one(t) * TaylorN(Taylor1{Float64}, 1, order = 1)
+                step = (; t, x, dx, xaux, δx, dδx, jac, dvars, varsaux, rv,
+                         parse_eqs = cache.parse_eqs)
                 # The Jacobian function, relative tolerance and step size bounds are optional.
-                for opts in ((), (linear_jac!,), (linear_jac!, _reltol),
-                             (linear_jac!, _reltol, 50.0), (linear_jac!, 0.0, 0.0, 0.5))
-                    if isempty(opts)
-                        expected = @inferred TI.taylorstep!(reference, linear!, _abstol, a)
-                    else
-                        expected = @inferred TI.taylorstep!(
-                            reference, linear!, _abstol, a, Base.tail(opts)...; jacobianfunc! = first(opts),
-                        )
-                    end
-                    @test_deprecated r"lyap_taylorstep!.*deprecated.*taylorstep!"s begin
-                        δt = @inferred TI.lyap_taylorstep!(
-                            cache.parse_eqs, linear!, t, x, dx, xaux, δx, dδx, jac, _abstol,
-                            dvars, varsaux, a, rv, opts...,
-                        )
-                        @test δt == expected
-                        @test x == reference.x
-                        @test dx == reference.dx
-                        @test jac == reference.jac
-                    end
-                    length(opts) == 3 && @test expected == 50.0
-                    length(opts) == 4 && @test expected == 0.5
+                for jacobianfunc! in (nothing, linear_jac!),
+                    opts in ((), (_reltol,), (_reltol, 50.0), (0.0, 0.0, 0.5))
+                    expected = @inferred TI.taylorstep!(
+                        reference, linear!, _abstol, a, opts...; jacobianfunc!)
+                    δt = @inferred TI.taylorstep!(step, linear!, _abstol, a, opts...; jacobianfunc!)
+                    @test δt == expected
+                    @test x == reference.x
+                    @test dx == reference.dx
+                    @test jac == reference.jac
+                    length(opts) == 2 && @test δt == 50.0
+                    length(opts) == 3 && @test δt == 0.5
                 end
                 @test reference.x[2](0.5) ≈ exp(a * 0.5)
                 @test TI.taylorstep!(reference, linear!, _abstol, a, 0.0, 0.0, 0.5) == 0.5
