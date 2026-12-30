@@ -16,10 +16,158 @@ import Logging: Warn
     f(x, p, t) = x^2
     g(x, p, t) = 0.3x
 
+    @testset "Taylor1 jet transport with explicit time dependence" begin
+        modulated(x, p, t) = sin(t) * x
+        function modulated!(dx, x, p, t)
+            dx[1] = x[1] * sin(t)
+            dx[2] = sin(p) * x[2]
+            return nothing
+        end
+        degree = 16
+        for m in (2, degree)
+            # At t0 = 0 the expansion of time with real coefficients
+            # would coincide with the parameter for m = degree.
+            ξ = Taylor1(m)
+            x0 = 1 + ξ
+            q0 = [x0, 2 - ξ]
+            cache = TaylorIntegration.init_cache(Val(false), 0.0, q0, 100, degree, modulated!, ξ)
+            @test cache.parse_eqs === Val(false)
+            time = cache.t
+            for (t0, tf) in ((0.0, 1.0), (0.25, -0.5))
+                # Compare all the time coefficients with the exact solution.
+                t, x = TaylorIntegration.init_expansions(t0, x0, degree)
+                TaylorIntegration.jetcoeffs!(modulated, t, x, nothing)
+                τ = t0 + Taylor1(degree)
+                h = exp(cos(t0) - cos(τ))
+                @test all(k -> x[k] ≈ h[k] * x0, 0:degree)
+                @test t isa Taylor1{Taylor1{Float64}}
+                @test all(k -> t[k] == τ[k] * one(ξ), 0:degree)
+
+                sol = taylorinteg(modulated, x0, t0, tf, degree, 1e-14; parse_eqs = false)
+                @test last(sol.t) == tf
+                @test last(sol.x) ≈ exp(cos(t0) - cos(tf)) * x0
+                tm = (t0 + tf) / 2
+                @test sol(tm) ≈ exp(cos(t0) - cos(tm)) * x0
+
+                sol = taylorinteg!(Val(false), modulated!, q0, t0, tf, 1e-14, cache, ξ)
+                @test cache.t === time
+                @test time[0] == tf * one(ξ)
+                @test last(sol.t) == tf
+                @test sol.x[end, 1] ≈ exp(cos(t0) - cos(tf)) * q0[1]
+                @test sol.x[end, 2] ≈ exp((tf - t0) * sin(ξ)) * q0[2]
+            end
+            times = 0.0:0.25:1.0
+            sol = taylorinteg(modulated!, q0, times, degree, 1e-14, ξ)
+            @test all(i -> sol.x[i, 1] ≈ exp(1 - cos(times[i])) * x0, eachindex(times))
+            @test all(i -> sol.x[i, 2] ≈ exp(times[i] * sin(ξ)) * q0[2], eachindex(times))
+        end
+
+        # Ordinary integration still uses a Taylor1 with real coefficients.
+        x0 = 1 + Taylor1(2)
+        @test first(TaylorIntegration.init_expansions(0.0, 1.0, degree)) isa Taylor1{Float64}
+        @test first(TaylorIntegration.init_expansions(0.0, [1.0], degree)) isa Taylor1{Float64}
+
+        # The order in time can be zero for any order of the initial perturbation.
+        for q0 in (x0, [x0])
+            t = first(TaylorIntegration.init_expansions(0.25f0, q0, 0))
+            @test order(t) == 0
+            @test order(t[0]) == order(x0)
+            @test t[0] == 0.25 * one(x0)
+        end
+
+        # Equations which require a time with real coefficients.
+        typed(x, p, t::Taylor1{<:Real}) = x
+        function typed!(dx, x, p, t::Taylor1{<:Real})
+            dx[1] = x[1]
+            dx[2] = -x[2]
+            return nothing
+        end
+        sol = @test_logs (Warn, r"Using a time with real coefficients") match_mode = :any taylorinteg(
+            typed, x0, 0.0, 1.0, degree, 1e-14)
+        @test last(sol.x) ≈ exp(1.0) * x0
+
+        # Initial polynomials of different orders share one expansion in time.
+        mixed = [x0, 1 + Taylor1(3)]
+        for times in ((0.0, 1.0), (0.0:0.25:1.0,))
+            sol = @test_logs (Warn, r"Using a time with real coefficients") match_mode = :any taylorinteg(
+                typed!, mixed, times..., degree, 1e-14)
+            @test sol.x[end, 1] ≈ exp(1.0) * (1 + Taylor1(3))
+            @test sol.x[end, 2] ≈ exp(-1.0) * mixed[2]
+            @test order.(mixed) == [2, 3]
+        end
+
+        sol = taylorinteg(modulated!, mixed, 0.0, 1.0, degree, 1e-14, Taylor1(3))
+        @test sol.x[end, 1] ≈ exp(1 - cos(1.0)) * (1 + Taylor1(3))
+        @test sol.x[end, 2] ≈ exp(sin(Taylor1(3))) * mixed[2]
+
+        @test_throws DimensionMismatch taylorinteg(
+            modulated!, [x0, Taylor1(3)], 0.0, 1.0, degree, 1e-14, Taylor1(2))
+        cache = TaylorIntegration.init_cache(Val(false), 0.0, x0, 100, degree, modulated)
+        @test_throws DimensionMismatch taylorinteg!(
+            Val(false), modulated, 1 + Taylor1(3), 0.0, 1.0, 1e-14, cache, nothing)
+
+        # Reusing the cache must leave the initial conditions and the
+        # previously computed solution unchanged.
+        sol = taylorinteg!(Val(false), modulated, x0, 0.0, 1.0, 1e-14, cache, nothing)
+        taylorinteg!(Val(false), modulated, 2 - x0, 0.0, 0.5, 1e-14, cache, nothing)
+        @test x0 == 1 + Taylor1(2)
+        @test first(sol.x) == x0
+        @test last(sol.x) ≈ exp(1 - cos(1.0)) * x0
+
+        t, x = TaylorIntegration.init_expansions(0.0, x0, degree)
+        @test_throws DimensionMismatch TaylorIntegration.jetcoeffs!(
+            modulated, t, Taylor1(Taylor1(3), degree), nothing)
+        # The right-hand side can have fewer or more coefficients than x.
+        for m in (0, 1, 3)
+            @test_throws DimensionMismatch TaylorIntegration.jetcoeffs!(
+                (x, p, t) -> p, t, x, Taylor1(Taylor1(m), degree))
+            @test_throws DimensionMismatch taylorinteg!(
+                Val(false), modulated, Taylor1(m), 0.0, 1.0, 1e-14, cache, nothing)
+        end
+        t[degree] = Taylor1(1)
+        @test_throws DimensionMismatch TaylorIntegration.jetcoeffs!(modulated, t, x, nothing)
+
+        # A time supplied to jetcoeffs! can have higher order terms.
+        t = Taylor1(Float32[0.25, 1, 2, 0], 4)
+        x = Taylor1(x0, 4)
+        TaylorIntegration.jetcoeffs!((x, p, t) -> t, t, x, nothing)
+        @test all(k -> x[k] == one(x0) * t[k-1] / k, 1:4)
+
+        # Supply the time directly for a system of equations.
+        q0 = [x0, x0]
+        cache = TaylorIntegration.init_cache(Val(false), 0.0, q0, 100, degree, modulated!, x0)
+        @test_throws DimensionMismatch taylorinteg!(
+            Val(false), modulated!, [x0, Taylor1(1)], 0.0, 1.0, 1e-14, cache, x0)
+        τ = Taylor1(degree)
+        x = Taylor1.(q0, degree)
+        TaylorIntegration.jetcoeffs!(modulated!, τ, x, zero.(x), similar(x), Taylor1(2))
+        h = exp(1 - cos(τ))
+        @test all(k -> x[1][k] ≈ h[k] * x0, 0:degree)
+        x[2][degree] = Taylor1(3)
+        @test_throws DimensionMismatch TaylorIntegration.jetcoeffs!(
+            modulated!, τ, x, zero.(x), similar(x), Taylor1(2))
+
+        # The event function uses the same independent variable.
+        event(dx, x, p, t) = (true, t - 0.45)
+        sol = taylorinteg(modulated!, event, q0, 0.0, 1.0, degree, 1e-14, Taylor1(2);
+                          maxstepsize = 0.1)
+        @test only(sol.tevents) ≈ 0.45 * one(x0)
+        @test sol.xevents[1, 1] ≈ exp(1 - cos(0.45)) * x0
+
+        # The derivative at order k requires the coefficient of order k+1.
+        forcing(x, p, t) = differentiate(sin(t))
+        t, x = TaylorIntegration.init_expansions(0.0, x0, degree)
+        TaylorIntegration.jetcoeffs!(forcing, t, x, nothing)
+        @test x[0] == x0
+        s = sin(Taylor1(degree))
+        @test all(k -> x[k] ≈ s[k] * one(x0), 1:degree)
+    end
+
     @testset "Test TaylorN jet transport (t0, tmax): 1-dim case" begin
         p = variables!("ξ", numvars = 1, order = 5, nowarn = true)
         x0 = 3.0 #"nominal" initial condition
         x0TN = x0 + p[1] #jet transport initial condition
+        @test first(TaylorIntegration.init_expansions(0.0, x0TN, _order)) isa Taylor1{Float64}
         t0 = 0.0
         tmax = 0.3
         solTN = (@test_logs (Warn, max_iters_reached()) taylorinteg(
@@ -65,9 +213,9 @@ import Logging: Warn
         xvTN_0 = evaluate.(xvTN)
         @test norm(exactsol.(tvTN, x0, t0) - xvTN_0, Inf) < 1E-12
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
+            disp = 0.001 * rand() # a small, random perturbation
             x0_disp = x0 + disp
-            dv = map(x -> [disp], tvTN) #a vector of identical displacements
+            dv = map(x -> [disp], tvTN) # a vector of identical perturbations
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 f,
                 x0_disp,
@@ -131,9 +279,9 @@ import Logging: Warn
         yvTN_0 = evaluate.(yvTN)
         @test norm(exactsol_g.(uvTN, y0, u0) - yvTN_0, Inf) < 1E-9
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
+            disp = 0.001 * rand() # a small, random perturbation
             y0_disp = y0 + disp
-            dv = map(x -> [disp], uvTN) #a vector of identical displacements
+            dv = map(x -> [disp], uvTN) # a vector of identical perturbations
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 g,
                 y0_disp,
@@ -201,7 +349,7 @@ import Logging: Warn
         xvT1_0 = evaluate.(xvT1)
         @test norm(exactsol.(tvT1, x0, t0) - xvT1_0, Inf) < 1E-12
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
+            disp = 0.001 * rand() # a small, random perturbation
             x0_disp = x0 + disp
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 f,
@@ -265,7 +413,7 @@ import Logging: Warn
         yvT1_0 = evaluate.(yvT1)
         @test norm(exactsol_g.(uvT1, y0, u0) - yvT1_0, Inf) < 1E-9
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
+            disp = 0.001 * rand() # a small, random perturbation
             y0_disp = y0 + disp
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 g,
@@ -324,7 +472,7 @@ import Logging: Warn
         xvT1_0 = xvT1.x.()
         @test isapprox(xv_analytical, xvT1_0, atol = 1e-10, rtol = 0)
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
+            disp = 0.001 * rand() # a small, random perturbation
             xv_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 f,
                 x0 + disp,
@@ -369,7 +517,7 @@ import Logging: Warn
         yvT1_0 = evaluate.(yvT1.x)
         @test isapprox(yv_analytical, yvT1_0, atol = 1e-10, rtol = 0)
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
+            disp = 0.001 * rand() # a small, random perturbation
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 g,
                 y0 + disp,
@@ -423,8 +571,8 @@ import Logging: Warn
         xvTN_0 = evaluate.(xvTN)
         @test isapprox(xv_analytical, xvTN_0, atol = 1e-10, rtol = 0)
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
-            dv = map(x -> [disp], tv) #a vector of identical displacements
+            disp = 0.001 * rand() # a small, random perturbation
+            dv = map(x -> [disp], tv) # a vector of identical perturbations
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 f,
                 x0 + disp,
@@ -470,8 +618,8 @@ import Logging: Warn
         yvTN_0 = evaluate.(yvTN)
         @test isapprox(yv_analytical, yvTN_0, atol = 1e-10, rtol = 0)
         for i = 1:5
-            disp = 0.001 * rand() #a small, random displacement
-            dv = map(x -> [disp], uv) #a vector of identical displacements
+            disp = 0.001 * rand() # a small, random perturbation
+            dv = map(x -> [disp], uv) # a vector of identical perturbations
             sol_disp = (@test_logs min_level = Logging.Warn taylorinteg(
                 g,
                 y0 + disp,
@@ -769,7 +917,7 @@ import Logging: Warn
         @test isapprox(xv[1, :], xvTN_0[1, :]) #nominal solution must coincide with jet evaluated at ξ=(0,0) at initial time
         @test isapprox(xv[end, :], xvTN_0[end, :]) #nominal solution must coincide with jet evaluated at ξ=(0,0) at final time
 
-        # a small displacement
+        # a small perturbation
         disp = 0.0001 #works even with 0.001, but we're giving it some margin
 
         #compare the jet solution evaluated at various variation vectors ξ, wrt to full solution, at each time evaluation point

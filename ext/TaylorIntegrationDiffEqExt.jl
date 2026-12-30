@@ -54,7 +54,8 @@ struct TaylorMethodCache{uType,rateType,tTType,uTType,PE,RV} <: ODEqCore.Ordinar
     rv::RV
 end
 
-struct TaylorMethodConstantCache{uTType,PE} <: ODEqCore.OrdinaryDiffEqConstantCache
+struct TaylorMethodConstantCache{tTType,uTType,PE} <: ODEqCore.OrdinaryDiffEqConstantCache
+    tT::tTType
     uT::uTType
     parse_eqs::PE
     rv::RetAlloc{uTType}
@@ -79,50 +80,7 @@ function ODEqCore.alg_cache(
     ::ODEqCore.DEVerbosity
 )
     order = alg.order
-    tT = Taylor1(typeof(t), order)
-    tT[0] = t
-    uT = Taylor1.(u, order)
-    duT = zero.(Taylor1.(u, order))
-    uauxT = similar(uT)
-    parse_eqs, rv = TaylorIntegration._determine_parsing!(alg.parse_eqs, f, tT, uT, duT, p)
-    return TaylorMethodCache(
-        u,
-        uprev,
-        similar(u),
-        zero(rate_prototype),
-        zero(rate_prototype),
-        tT,
-        uT,
-        duT,
-        uauxT,
-        TaylorIntegration._parse_eqs_val(parse_eqs),
-        rv,
-    )
-end
-
-# This method is used for DynamicalODEFunction's (`parse_eqs=false`): tmpT1 and arrT1
-# must have the proper type to build `TaylorMethodCache`
-function ODEqCore.alg_cache(
-    alg::TaylorMethodParams,
-    u::ArrayPartition,
-    rate_prototype,
-    uEltypeNoUnits,
-    uBottomEltypeNoUnits,
-    tTypeNoUnits,
-    uprev,
-    uprev2,
-    f,
-    t,
-    dt,
-    reltol,
-    p,
-    calck,
-    ::Val{true},
-    ::ODEqCore.DEVerbosity
-)
-    order = alg.order
-    tT = Taylor1(typeof(t), order)
-    tT[0] = t
+    tT = TaylorIntegration.timejet(t, u, order)
     uT = Taylor1.(u, order)
     duT = zero.(Taylor1.(u, order))
     uauxT = similar(uT)
@@ -161,12 +119,11 @@ function ODEqCore.alg_cache(
     ::ODEqCore.DEVerbosity
 )
     order = alg.order
-    tT = Taylor1(typeof(t), order)
-    tT[0] = t
-    uT = Taylor1(u, order)
+    tT, uT = TaylorIntegration.init_expansions(t, u, order)
     parse_eqs, rv = TaylorIntegration._determine_parsing!(alg.parse_eqs, f, tT, uT, p)
     return TaylorMethodConstantCache(
-        Taylor1(u, alg.order),
+        tT,
+        uT,
         TaylorIntegration._parse_eqs_val(parse_eqs),
         rv,
     )
@@ -174,10 +131,10 @@ end
 
 function ODEqCore.initialize!(integrator, c::TaylorMethodConstantCache)
     (; u, t, f, p) = integrator
-    tT = Taylor1(typeof(t), integrator.alg.order)
-    tT[0] = t
+    tT = c.tT
+    TaylorIntegration._update_time!(tT, t)
     TaylorSeries.zero!(c.uT)
-    c.uT[0] = u
+    TaylorIntegration._update_state!(c.uT, u)
     TaylorIntegration.__jetcoeffs!(c.parse_eqs, f, tT, c.uT, p, c.rv)
     # FSAL stuff
     integrator.kshortsize = 2
@@ -192,10 +149,10 @@ end
 
 function ODEqCore.perform_step!(integrator, cache::TaylorMethodConstantCache)
     (; u, t, dt, f, p) = integrator
-    tT = Taylor1(typeof(t), integrator.alg.order)
-    tT[0] = t + dt
+    tT = cache.tT
     u = evaluate(cache.uT, dt)
-    cache.uT[0] = u
+    TaylorIntegration._update_time!(tT, t + dt)
+    TaylorIntegration._update_state!(cache.uT, u)
     TaylorIntegration.__jetcoeffs!(cache.parse_eqs, f, tT, cache.uT, p, cache.rv)
     k = f(u, p, t + dt) # For the interpolation, needs k at the updated point
     integrator.stats.nf += 1
@@ -222,14 +179,10 @@ end
 
 function ODEqCore.perform_step!(integrator, cache::TaylorMethodCache)
     (; t, dt, u, f, p) = integrator
-    (; k, tT, uT, duT, uauxT, parse_eqs, rv) = cache
+    (; k, tT, uT, duT) = cache
     evaluate!(uT, dt, u)
-    tT[0] = t + dt
-    for i in eachindex(u)
-        @inbounds uT[i][0] = u[i]
-        @inbounds TaylorSeries.zero!(duT[i], 0)
-    end
-    TaylorIntegration.__jetcoeffs!(parse_eqs, f, tT, uT, duT, uauxT, p, rv)
+    TaylorIntegration._update_time!(tT, t + dt)
+    update_jetcoeffs_cache!(u, f, p, cache)
     k = constant_term.(duT) # For the interpolation, needs k at the updated point
     integrator.stats.nf += 1
 end
@@ -319,12 +272,13 @@ function DiffEqBase.solve(
     integrator.sol
 end
 
-# used in continuous callbacks and related methods to update Taylor expansions cache
+# Update the Taylor expansions after a step or a continuous callback.
 function update_jetcoeffs_cache!(u, f, p, cache::TaylorMethodCache)
     (; tT, uT, duT, uauxT, parse_eqs, rv) = cache
-    @inbounds for i in eachindex(u)
-        @inbounds uT[i][0] = u[i]
-        @inbounds TaylorSeries.zero!(duT[i], 0)
+    # The equations overwrite duT and may assign uT[i] or tT directly to duT[i].
+    # Clearing duT would then change the state or the independent variable.
+    for i in eachindex(u)
+        @inbounds TaylorIntegration._update_state!(uT[i], u[i])
     end
     TaylorIntegration.__jetcoeffs!(parse_eqs, f, tT, uT, duT, uauxT, p, rv)
     return nothing
@@ -359,7 +313,7 @@ function ODEqCore._ode_addsteps!(
             copyat_or_push!(k, 2, f(u, p, t + dt))
         end
     end
-    cache.tT[0] = t + dt          # time label of the end of the interval
+    TaylorIntegration._update_time!(cache.tT, t + dt)
     update_jetcoeffs_cache!(u, f, p, cache)
     nothing
 end

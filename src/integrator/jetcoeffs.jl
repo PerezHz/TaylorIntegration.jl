@@ -1,5 +1,30 @@
 # This file is part of the TaylorIntegration.jl package; MIT licensed
 
+"""
+    rhs_time(t, f, args...)
+
+Return the Taylor expansion of the independent variable used to evaluate
+the RHS of the ODE, `f(args..., t)`.
+
+Return `t` if `f(args..., t)` is applicable. For `Taylor1` initial conditions,
+if `f` requires a time with real coefficients, return the Taylor expansion
+obtained by setting the initial perturbation to zero and issue a warning.
+This is done only if `t` is independent of the initial perturbation.
+"""
+@inline rhs_time(t, f, args...) = t
+
+@inline function rhs_time(t::Taylor1{Taylor1{T}}, f::F, args::Vararg{Any,N}) where {T<:Real,F,N}
+    applicable(f, args..., t) && return t
+    # A time supplied to jetcoeffs! may depend on the initial perturbation.
+    all(c -> all(iszero, Iterators.drop(c.coeffs, 1)), t.coeffs) || return t
+    time = Taylor1(map(constant_term, t.coeffs))
+    applicable(f, args..., time) || return t
+    @warn """Using a time with real coefficients for `$f`. Products of time and state
+    may be incorrect in Taylor1 jet transport. Use `t::Taylor1` or omit the type
+    declaration.""" maxlog = 1 _id = typeof(f)
+    return time
+end
+
 # jetcoeffs!
 @doc doc"""
     jetcoeffs!(eqsdiff, t, x, params)
@@ -13,7 +38,9 @@ derivatives obtained from the differential equations
 `t` is the independent variable, and `params` are the parameters appearing on the
 function defining the differential equation. See [`taylorinteg`](@ref) for examples
 and convention for `eqsdiff`. Note that `x` is of type `Taylor1{U}` where
-`U<:Number`; `t` is of type `Taylor1{T}` where `T<:Real`.
+`U<:Number`; `t` is a `Taylor1` polynomial. For `Taylor1` initial conditions, the
+coefficients of `t` are constant polynomials of the same order as the
+initial conditions.
 
 Initially, `x` contains only the 0-th order Taylor coefficient of
 the current system state (the initial conditions), and `jetcoeffs!`
@@ -25,7 +52,8 @@ function jetcoeffs!(
     t::Taylor1{T},
     x::Taylor1{U},
     params,
-) where {T<:Real,U<:Number}
+) where {T<:Union{Real,Taylor1},U<:Number}
+    time = rhs_time(timejet(t, x), eqsdiff, x, params)
     xorder = order(x)
     for ord = 0:xorder-1
         ordnext = ord + 1
@@ -34,7 +62,7 @@ function jetcoeffs!(
         @inbounds xaux = Taylor1(@views x.coeffs[begin:ordnext])
 
         # Equations of motion
-        dx = eqsdiff(xaux, params, t)
+        dx = eqsdiff(xaux, params, time)
 
         # Recursion relation
         solcoeff!(x, dx, ordnext)
@@ -54,9 +82,10 @@ derivatives obtained from the differential equations
 `t` is the independent variable, and `params` are the parameters appearing on the
 function defining the differential equation. See [`taylorinteg`](@ref) for examples
 and convention for `eqsdiff`. Note that `x` is of type `Vector{Taylor1{U}}`
-where `U<:Number`; `t` is of type `Taylor1{T}` where `T<:Real`. In this case,
-two auxiliary containers `dx` and `xaux` (both of the same type as `x`) are
-needed to avoid allocations.
+where `U<:Number`. As in the scalar case, the coefficients of `t` are
+constant polynomials for `Taylor1` initial conditions. Two auxiliary
+containers `dx` and `xaux` (both of the same type as `x`) are needed to
+avoid allocations.
 
 Initially, `x` contains only the 0-th order Taylor coefficient of
 the current system state (the initial conditions), and `jetcoeffs!`
@@ -70,7 +99,8 @@ function jetcoeffs!(
     dx::AbstractArray{Taylor1{U},N},
     xaux::AbstractArray{Taylor1{U},N},
     params,
-) where {T<:Real,U<:Number,N}
+) where {T<:Union{Real,Taylor1},U<:Number,N}
+    time = rhs_time(timejet(t, x), eqsdiff!, dx, xaux, params)
     xorder = order(x[1])
     for ord = 0:xorder-1
         ordnext = ord + 1
@@ -81,7 +111,7 @@ function jetcoeffs!(
         end
 
         # Equations of motion
-        eqsdiff!(dx, xaux, params, t)
+        eqsdiff!(dx, xaux, params, time)
 
         # Recursion relations
         for j in eachindex(x)

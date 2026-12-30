@@ -6,14 +6,21 @@
 | group | what it measures |
 |---|---|
 | `Kepler` | parsed; dense; `trange`; in-place (isolates the integration loop) |
-| `Scalar` | parsed, not parsed and no macro (the only group with the not parsed path: cheap) |
-| `Pendulum` (root finding), `Lyapunov`, `JetTransport` | the other integrators (parsed) |
+| `Scalar` | parsed, not parsed and no macro |
+| `Pendulum` (root finding), `Lyapunov` | the other integrators (parsed) |
+| `JetTransport` | parsed pendulum and unparsed equations with explicit time dependence |
 | `Overhead` | per-call costs: cache construction, `_determine_parsing!`, `_exact_step` |
 | `Interface` | native vs. common interface (needs `OrdinaryDiffEqCore` and `SciMLBase`) |
 
 Besides times, the suite records the number of steps of each benchmark, so that the comparison reports
 time and allocations *per step*, and the fixed cost per call and the cost per step of the common
 interface. Time is a soft signal (noisy); allocation counts are deterministic.
+
+The `Taylor1 time` benchmarks integrate `dx/dt = sin(t) * x` with a
+`Taylor1` initial condition of order 2 or 16. The integrator constructs
+the nested expansion of time once when initializing the cache. On older
+versions the equations construct it at each evaluation. Both runs check
+the solution at `t = 1` before timing.
 
 ## Environment
 

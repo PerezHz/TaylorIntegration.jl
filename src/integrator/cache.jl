@@ -165,17 +165,92 @@ struct LyapunovSpectrumTRangeCache{
     parse_eqs::PARSE_EQS
 end
 
+"""
+    _common_order(q0)
+
+For `Taylor1` initial conditions of different orders, extend the shorter
+polynomials with zeros to the largest order. Leave `q0` unchanged otherwise.
+"""
+_common_order(q0) = q0
+
+function _common_order(q0::AbstractVector{<:Taylor1})
+    allequal(order(x) for x in q0) && return q0
+    m = maximum(order, q0)
+    return [Taylor1(x.coeffs, m) for x in q0]
+end
+
+"""
+    _time_coefficient(t0, x0)
+
+Return `t0` as a constant polynomial in the initial perturbation for `Taylor1`
+initial conditions. Otherwise, return `t0`.
+"""
+@inline _time_coefficient(t0, x0) = t0
+@inline _time_coefficient(t0, x0::Taylor1{U}) where {U} = Taylor1(convert(U, t0), order(x0))
+
+@inline function _time_coefficient(t0, q0::AbstractArray{<:Taylor1})
+    allequal(order(x) for x in q0) ||
+        throw(DimensionMismatch("Inconsistent orders of the initial conditions"))
+    return _time_coefficient(t0, first(q0))
+end
+
+"""
+    timejet(t0, x0, degree)
+    timejet(t, x)
+
+Return the Taylor expansion of the independent variable. For jet transport
+with `Taylor1` initial conditions, each coefficient of `t` is a constant
+polynomial in the initial perturbation.
+"""
+@inline function timejet(t0, x0, degree)
+    c = _time_coefficient(t0, x0)
+    # Each coefficient must have its own storage.
+    coeffs = TS.FixedSizeVectorDefault{typeof(c)}(undef, degree + 1)
+    coeffs[1] = c
+    degree > 0 && (coeffs[2] = one(c))
+    for i in 3:degree+1
+        coeffs[i] = zero(c)
+    end
+    return Taylor1(coeffs)
+end
+
+# A direct call to jetcoeffs! may supply higher order terms in t.
+@inline timejet(t, x) = t
+
+@inline function timejet(t::Taylor1{<:Real}, x::Taylor1{<:Taylor1})
+    time = Taylor1(map(c -> _time_coefficient(c, x[0]), t.coeffs))
+    return timejet(time, x)
+end
+
+@inline function timejet(t::Taylor1{<:Taylor1}, x::Taylor1{<:Taylor1})
+    m = order(t[0])
+    all(c -> order(c) == m, t.coeffs) && all(c -> order(c) == m, x.coeffs) ||
+        throw(DimensionMismatch("Inconsistent orders of the Taylor1 coefficients"))
+    return t
+end
+
+@inline function timejet(t, x::AbstractArray{<:Taylor1{<:Taylor1}})
+    time = timejet(t, first(x))
+    m = order(time[0])
+    for a in Iterators.drop(x, 1)
+        all(c -> order(c) == m, a.coeffs) ||
+            throw(DimensionMismatch("Inconsistent orders of the Taylor1 coefficients"))
+    end
+    return time
+end
+
 # init_expansions
 
-function init_expansions(t0::T, x0::U, order::Int) where {T,U}
-    t = t0 + Taylor1(T, order)
+# Inlining this method introduces extra allocations in the scalar taylorinteg.
+@noinline function init_expansions(t0::T, x0::U, order::Int) where {T,U}
+    t = timejet(t0, x0, order)
     x = Taylor1(x0, order)
     return t, x
 end
 
 function init_expansions(t0::T, q0::Vector{U}, order::Int) where {T,U}
     dof = length(q0)
-    t = t0 + Taylor1(T, order)
+    t = timejet(t0, q0, order)
     x = Array{Taylor1{U}}(undef, dof)
     dx = Array{Taylor1{U}}(undef, dof)
     init_expansions!(x, dx, q0, order)
@@ -319,6 +394,12 @@ function init_cache(
     )
 end
 
+# The identity matrix for the variational equations must have the same
+# polynomial order as the initial conditions.
+function _initial_variations(q0)
+    return [i == j ? one(q0[i]) : zero(q0[i]) for i in eachindex(q0), j in eachindex(q0)]
+end
+
 function init_cache_lyap(
     t0::T,
     q0::Vector{U},
@@ -330,9 +411,9 @@ function init_cache_lyap(
 ) where {U,T}
     # Initialize the vector of Taylor1 expansions
     dof = length(q0)
-    jt = Matrix{U}(I, dof, dof)
+    jt = _initial_variations(q0)
     x0 = similar(q0, dof + dof * dof)
-    x0[1:dof] .= q0
+    _copy_state!(x0, q0)
     @views x0[dof+1:end] .= jt[:]
     t, x, dx = init_expansions(t0, x0, order)
     # Determine if specialized jetcoeffs! method exists
@@ -382,9 +463,9 @@ function init_cache_lyap(
     # Initialize the vector of Taylor1 expansions
     t0 = trange[1]
     dof = length(q0)
-    jt = Matrix{U}(I, dof, dof)
+    jt = _initial_variations(q0)
     x0 = similar(q0, dof + dof * dof)
-    x0[1:dof] .= q0
+    _copy_state!(x0, q0)
     @views x0[dof+1:end] .= jt[:]
     t, x, dx = init_expansions(t0, x0, order)
     # Determine if specialized jetcoeffs! method exists
@@ -400,7 +481,7 @@ function init_cache_lyap(
         nothing,
         Array{Taylor1{U}}(undef, nx0),
         x0,
-        similar(q0),
+        zero.(q0),
         Array{U}(undef, dof, nn),
         similar(q0),
         Array{TaylorN{Taylor1{U}}}(undef, dof),
@@ -425,20 +506,44 @@ function init_cache_lyap(
     return cache
 end
 
+"""
+    _update_time!(t, t0)
+
+Update the constant term of the independent variable.
+"""
+@inline _update_time!(t, t0) = (t[0] = t0)
+@inline _update_time!(t::Taylor1{Taylor1{T}}, t0) where {T} = (t[0][0] = convert(T, t0))
+
+"""
+    _update_state!(x, x0)
+
+Update the constant term of `x`. For `Taylor1` initial conditions, reuse
+the coefficients of the polynomial in the initial perturbation.
+"""
+@inline _update_state!(x, x0) = (x[0] = x0)
+
+@inline function _update_state!(x::Taylor1{<:Taylor1}, x0::Taylor1)
+    dest, src = x[0].coeffs, x0.coeffs
+    for i in eachindex(dest, src)
+        @inbounds dest[i] = src[i]
+    end
+    return nothing
+end
+
 # update_cache!
 
 function update_cache!(cache::ScalarCache, t0::T, x0::U) where {T,U}
     (; t, x) = cache
-    @inbounds x[0] = x0
-    @inbounds t[0] = t0
+    _update_time!(t, t0)
+    _update_state!(x, x0)
     return nothing
 end
 
 function update_cache!(cache::AbstractVectorCache, t0::T, x0::Vector{U}) where {T,U}
     (; t, x) = cache
-    @inbounds for i in eachindex(x0)
-        x[i][0] = x0[i]
+    _update_time!(t, t0)
+    for i in eachindex(x, x0)
+        _update_state!(x[i], x0[i])
     end
-    @inbounds t[0] = t0
     return nothing
 end

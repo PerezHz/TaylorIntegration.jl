@@ -44,9 +44,10 @@ end
     a::Taylor1{Taylor1{T}},
     k::Int,
 ) where {T<:TaylorSeries.NumberNotSeriesN}
-    @inbounds for l in eachindex(a[k-1])
-        # res[k][l] = a[k-1][l] / k
-        TS.div!(res[k], a[k-1], k, l)
+    # The equations may return a polynomial of a different order.
+    dest, src = res[k].coeffs, a[k-1].coeffs
+    for i in eachindex(dest, src)
+        @inbounds dest[i] = src[i] / k
     end
     return nothing
 end

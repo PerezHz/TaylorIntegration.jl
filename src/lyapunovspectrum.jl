@@ -52,7 +52,7 @@ function stabilitymatrix!(
     dvars::Vector{TaylorN{Taylor1{U}}},
     params,
     ::Nothing,
-) where {T<:Real,U<:Number}
+) where {T<:Union{Real,Taylor1},U<:Number}
     # Set δx equal to current value of x plus 1st-order variations
     for ind in eachindex(δx)
         @inbounds δx[ind] = x[ind] + dvars[ind]
@@ -72,12 +72,17 @@ function stabilitymatrix!(
     dvars::Vector{TaylorN{Taylor1{U}}},
     params,
     jacobianfunc!::J,
-) where {T<:Real,U<:Number,J}
+) where {T<:Union{Real,Taylor1},U<:Number,J}
     jacobianfunc!(jac, x, params, t)
     nothing
 end
 stabilitymatrix!(eqsdiff!, t, x, δx, dδx, jac, dvars, params) =
     stabilitymatrix!(eqsdiff!, t, x, δx, dδx, jac, dvars, params, nothing)
+
+# For jet transport expand the length of the vector in the initial perturbation.
+# norm(v) would instead take the norm of all its Taylor coefficients.
+_variation_norm(v) = norm(v)
+_variation_norm(v::AbstractVector{<:Taylor1}) = sqrt(real(dot(v, v)))
 
 # Modified from `cgs` and `mgs`, obtained from:
 # http://nbviewer.jupyter.org/url/math.mit.edu/~stevenj/18.335/Gram-Schmidt.ipynb
@@ -104,7 +109,7 @@ function classicalGS!(A, Q, R, aⱼ, qᵢ, vⱼ)
                 vⱼ[ind] -= R[i, j] * qᵢ[ind]
             end
         end
-        @inbounds R[j, j] = norm(vⱼ)
+        @inbounds R[j, j] = _variation_norm(vⱼ)
         # Q[:,j] = vⱼ / R[j,j]
         for ind = 1:m
             @inbounds Q[ind, j] = vⱼ[ind] / R[j, j]
@@ -136,7 +141,7 @@ function modifiedGS!(A, Q, R, aⱼ, qᵢ, vⱼ)
                 vⱼ[ind] -= R[i, j] * qᵢ[ind]
             end
         end
-        @inbounds R[j, j] = norm(vⱼ)
+        @inbounds R[j, j] = _variation_norm(vⱼ)
         # Q[:,j] = vⱼ / R[j,j]
         for ind = 1:m
             @inbounds Q[ind, j] = vⱼ[ind] / R[j, j]
@@ -164,7 +169,7 @@ function lyap_jetcoeffs!(
     dx::AbstractVector{Taylor1{S}},
     jac::Matrix{Taylor1{S}},
     varsaux::Array{Taylor1{S},3},
-) where {T<:Real,S<:Number}
+) where {T<:Union{Real,Taylor1},S<:Number}
     torder = order(t)
     # `dofrange` behaves like 1:dof, where `dof = size(jac, 1)`. Used to initialize `b` and `li`
     dofrange = axes(jac, 1)
@@ -225,7 +230,7 @@ via automatic differentiation using `TaylorSeries.jl`.
 function lyap_taylorstep!(
     ::Val{V},
     f!::F,
-    t::Taylor1{T},
+    t::Taylor1{<:Union{T,Taylor1}},
     x::Vector{Taylor1{U}},
     dx::Vector{Taylor1{U}},
     xaux::Vector{Taylor1{U}},
@@ -286,7 +291,8 @@ Otherwise, whenever `length(q0) != TaylorSeries.get_numvars()`, then
 `lyap_taylorinteg` throws an `AssertionError`. Optionally, the user may provide
 a Jacobian function `jacobianfunc!` to evaluate the current value of the Jacobian.
 Otherwise, the current value of the Jacobian is computed via automatic
-differentiation using `TaylorSeries.jl`.
+differentiation using `TaylorSeries.jl`. For `Taylor1` initial conditions,
+supply the Jacobian function `jacobianfunc!`.
 
 """
 function lyap_taylorinteg(
@@ -308,6 +314,7 @@ function lyap_taylorinteg(
     dof = length(q0)
 
     # Allocation
+    q0 = _common_order(q0)
     cache = init_cache_lyap(t0, q0, maxsteps, order, f!, params; parse_eqs)
 
     # If user does not provide Jacobian, check number of TaylorN variables and initialize _dv
@@ -361,7 +368,7 @@ function lyap_taylorinteg!(
 
     # Initial conditions
     sign_tstep = copysign(1, tmax - t0)
-    x0[1:dof] .= q0
+    _copy_state!(x0, q0)
     @views x0[dof+1:end] .= jt[:]
     update_cache!(cache, t0, x0)
     t00 = t0
@@ -369,8 +376,8 @@ function lyap_taylorinteg!(
     @inbounds tv[1] = t0
     @inbounds for ind in eachindex(q0)
         xv[ind, 1] = q0[ind]
-        λ[ind, 1] = zero(U)
-        λtsum[ind] = zero(U)
+        λ[ind, 1] = zero(q0[ind])
+        λtsum[ind] = zero(q0[ind])
     end
 
     # Integration
@@ -412,7 +419,7 @@ function lyap_taylorinteg!(
         nsteps += 1
         @inbounds tv[nsteps] = t0
         @inbounds for ind in eachindex(q0)
-            xv[ind, nsteps] = x0[ind]
+            xv[ind, nsteps] = _stored_value(x0[ind])
             λtsum[ind] += log(RH[ind, ind])
             λ[ind, nsteps] = λtsum[ind] / tspan
         end
@@ -453,6 +460,7 @@ function lyap_taylorinteg(
     @assert (issorted(trange) || issorted(trange, rev = true)) "`trange` or `reverse(trange)` must be sorted"
 
     # Allocation
+    q0 = _common_order(q0)
     cache = init_cache_lyap(trange, q0, maxsteps, order, f!, params; parse_eqs)
 
     # If user does not provide Jacobian, check number of TaylorN variables and initialize _dv
@@ -506,15 +514,15 @@ function lyap_taylorinteg!(
     # Initial conditions
     @inbounds t0, t1, tmax = trange[1], trange[2], trange[end]
     sign_tstep = copysign(1, tmax - t0)
-    x0[1:dof] .= q0
+    _copy_state!(x0, q0)
     @views x0[dof+1:end] .= jt[:]
     update_cache!(cache, t0, x0)
     t00 = t0
     tspan = zero(T)
     @inbounds for ind in eachindex(q0)
         xv[ind, 1] = q0[ind]
-        λ[ind, 1] = zero(U)
-        λtsum[ind] = zero(U)
+        λ[ind, 1] = zero(q0[ind])
+        λtsum[ind] = zero(q0[ind])
     end
 
     # Integration
@@ -550,11 +558,11 @@ function lyap_taylorinteg!(
         evaluate!(x, δt, x0) # Update x0
         tnext = t0 + δt
         # Evaluate solution at times within convergence radius
-        while t1 < tnext
+        while sign_tstep * t1 < sign_tstep * tnext
             evaluate!(x[1:dof], t1 - t0, q1)
-            @inbounds xv[:, iter] .= q1
+            @inbounds xv[:, iter] .= _stored_value.(q1)
             for ind in eachindex(jt)
-                @inbounds jt[ind] = evaluate(x[dof+ind], δt)
+                @inbounds jt[ind] = evaluate(x[dof+ind], t1 - t0)
             end
             modifiedGS!(jt, QH, RH, aⱼ, qᵢ, vⱼ)
             tspan = t1 - t00
@@ -565,7 +573,7 @@ function lyap_taylorinteg!(
             @inbounds t1 = trange[iter]
         end
         if δt == tmax - t0
-            @inbounds xv[:, iter] .= x0[1:dof]
+            @inbounds xv[:, iter] .= _stored_value.(x0[1:dof])
             for ind in eachindex(jt)
                 @inbounds jt[ind] = x0[dof+ind]
             end
