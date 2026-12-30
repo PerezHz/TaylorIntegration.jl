@@ -66,6 +66,7 @@ end
     for T in (Float32, Float64)
         x0 = T[0.6, 1.2, 0.1, -0.5]
         check_coefficients(riccati, T(1), T(3), 16)
+        check_coefficients(pendula!, x0, 2, 1)
         check_coefficients(pendula!, x0, 2, 16)
         check_coefficients(independent!, x0, nothing, 16)
         sol = taylorinteg(riccati, T(1), zero(T), one(T), 16, eps(T), T(3))

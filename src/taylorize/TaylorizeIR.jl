@@ -253,20 +253,19 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
     reset!(j, t)
     init_rhs!(j, x, dx)
     indices = eachindex(x, dx, rhs)
-    # Separate the first evaluation, which may grow tmp, from the remaining
-    # orders. Only the latter are repeated in the inner loop.
     iszero(j.degree) && return nothing
-    j.used = j.ntime = 0
-    _, n = j(0, 0, f, rhs, x, params, t)
-    count = (n, j.used, j.ntime)
-    for i in indices
-        check_order(j, rhs[i])
-        TI.solcoeff!(x[i], rhs[i], 1)
-    end
-    for k in 1:j.degree-1
+    count = (0, 0, 0)
+    for k in 0:j.degree-1
         j.used = j.ntime = 0
-        _, n = @inline j(k, 0, f, rhs, x, params, t)
-        check_count(k, (n, j.used, j.ntime), count)
+        # Inline the equations only for k > 0. Julia can then omit the
+        # code specific to order zero, including the calls to grow!
+        # for additional temporary Taylor expansions.
+        _, n = if iszero(k)
+            j(0, 0, f, rhs, x, params, t)
+        else
+            @inline j(k, 0, f, rhs, x, params, t)
+        end
+        count = check_count(k, (n, j.used, j.ntime), count)
         @inbounds for i in indices
             check_order(j, rhs[i], k)
             TI.solcoeff!(x[i], rhs[i], k + 1)

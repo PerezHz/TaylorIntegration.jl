@@ -57,14 +57,15 @@ signature. The distinction between primitive and derived rules follows
   equations construct them. Each call to an array constructor inside a loop
   gets a separate array. A different size or element type at the beginning
   of a new step replaces the corresponding array.
-* `jetcoeffs!` starts each order with `n = 0` and resets the number of
-  temporary arrays in use. For vector equations the first evaluation can
-  grow the workspace. This call uses the same method as the initial
-  allocation. For the remaining orders we ask Julia to insert the body
-  of the equations directly into the loop (inlining). These orders reuse
-  the storage and update the state directly with `solcoeff!`. At the end
-  of the step it copies orders 0 through `degree-1` of each derivative
-  to `dx`. For `Taylor1` and `TaylorN` coefficients it uses
+* `jetcoeffs!` loops over orders 0 through `degree-1`. It starts each
+  order with `n = 0` and resets the number of temporary arrays in use.
+  The evaluation at order zero may require more temporary expansions
+  or arrays. The remaining orders must use the same number of each.
+  For vector equations we ask Julia to insert the body of the equations
+  directly into the loop (inlining) for these remaining orders.
+  At each order `solcoeff!` updates the state. For vector equations,
+  `jetcoeffs!` copies orders 0 through `degree-1` of each derivative to
+  `dx` at the end of the step. For `Taylor1` and `TaylorN` coefficients it uses
   `TaylorSeries.identity!` to copy each polynomial. This keeps `dx` and `x`
   separate even for assignments such as `dx[1] = x[2]`.
 
