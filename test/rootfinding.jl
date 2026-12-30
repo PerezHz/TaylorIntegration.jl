@@ -77,6 +77,26 @@ end
     plain = @inferred taylorinteg!(output, f!, [0.0], args...; g = nothing)
     @test plain.t == sol.t && plain.x == sol.x
     @test isnothing(plain.tevents)
+
+    # Find a zero of the first derivative, with and without parameters.
+    g2(dx, x, p, t) = (true, (x[1] - something(p, 0.25))^2)
+    q0 = [0.0]
+    trange = [0.0, 0.5, 1.0]
+    opts = (g = g2, eventorder = 1, newtoniter = 5, nrabstol = 1e-14, maxsteps = 3)
+    for times in ((0.0, 1.0), (trange,)), params in ((), (0.375,))
+        sol = taylorinteg(f!, q0, times..., 6, 1e-16, params...; opts...)
+        @test sol.tevents == [isempty(params) ? 0.25 : only(params)]
+    end
+    for output in (Val(false), TI.NonDenseOutput(), Val(true), TI.DenseOutput())
+        cache = TI.init_cache(output, 0.0, q0, 3, 6, f!, 0.375)
+        sol = @inferred taylorinteg!(output, f!, q0, 0.0, 1.0, 1e-16, cache, 0.375; opts...)
+        @test sol.tevents == [0.375]
+    end
+    cache = TI.init_cache(Val(false), trange, q0, 3, 6, f!, 0.375)
+    sol = @inferred taylorinteg!(f!, q0, trange, 1e-16, cache, 0.375;
+                                 opts..., copy_solution = Val(false))
+    @test sol.tevents == [0.375]
+    @test Base.mightalias(sol.x, cache.xv)
 end
 
 @testset "Testing `rootfinding.jl`" begin

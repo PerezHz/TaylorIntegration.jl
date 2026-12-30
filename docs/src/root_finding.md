@@ -77,6 +77,14 @@ argument to `taylorinteg`. The function returns a tuple consisting of a `Bool`
 and a `Taylor1`. To detect a crossing, the first component must be `true` at
 both ends of the step and the second component must change sign.
 
+!!! note "Root finding in TaylorIntegration.jl v0.19"
+    Starting with v0.19, pass the event function as the keyword argument `g`
+    when using `taylorinteg` or `taylorinteg!` for root finding. For example, replace
+    `taylorinteg(f!, g, q0, t0, tmax, order, abstol, params)` with
+    `taylorinteg(f!, q0, t0, tmax, order, abstol, params; g)`.
+    The latter call also works in v0.18.22. Omit `g` or pass `g = nothing`
+    for ordinary integration.
+
 For the present example, we are looking for crossings through the surface ``x=0``,
 which corresponds to `x[1]==0`, restricting the crossings to satisfy ``\dot x > 0``. i.e., `x[3]>0`. We thus define the function `g` as
 ```@example poincare
