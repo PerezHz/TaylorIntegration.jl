@@ -16,6 +16,46 @@ end
 @inline complete(j, x) = isbits(x)
 
 """
+    at_order_zero(f, j, k, n, R, args...)
+
+Save the result of `f(args...)` in temporary expansions at order zero.
+All coefficients of the arguments must be known at that order. For
+an array restore the entries at each order, as in a delayed evaluation.
+"""
+function at_order_zero(f::F, j::Jet{T}, k, n, ::Type{Taylor1}, args...) where {F,T}
+    c = temporary!(j, k, n+1)
+    if iszero(k)
+        complete(j, args) || throw(ArgumentError("Expected complete Taylor expansions"))
+        a = f(args...)::Taylor1{T}
+        check_order(j, a)
+        TS.identity!(c, a)
+        push!(j.complete, c => false)
+    end
+    return c, n+1
+end
+
+function at_order_zero(f::F, j::Jet{T}, k, n, ::Type{R}, args...) where {F,T,R<:Array}
+    if iszero(k)
+        complete(j, args) || throw(ArgumentError("Expected complete Taylor expansions"))
+        a = f(args...)::R{Taylor1{T}}
+        result = workspace!(j, k, size(a))
+    else
+        j.used += 1
+        result = j.arrays[j.used]::R{Taylor1{T}}
+    end
+    for i in eachindex(result)
+        c = temporary!(j, k, n+i)
+        if iszero(k)
+            check_order(j, a[i])
+            TS.identity!(c, a[i])
+            push!(j.complete, c => false)
+        end
+        result[i] = c
+    end
+    return (; workspace = result, n = n+length(result))
+end
+
+"""
     j(k, n, numtype, a)
     j(k, n, order, a)
 
@@ -128,6 +168,25 @@ function (j::Jet{T})(
 end
 
 """
+    linear_shift!(c, a, shift)
+
+Evaluate the polynomial with coefficients in `a` at a linear expansion
+`shift`. Only two terms of each product contribute. Start at the highest
+order so that `c[r-1]` is still available when computing `c[r]`. As in
+`mul!`, start each sum at zero to preserve signed zeros.
+"""
+function linear_shift!(c::Taylor1{T}, a, shift) where {T}
+    TS.zero!(c)
+    @inbounds for l in reverse(eachindex(a))
+        for r in min(order(c), lastindex(a)-l):-1:1
+            c[r] = (zero(T) + c[r-1] * shift[1]) + c[r] * shift[0]
+        end
+        c[0] = (zero(T) + c[0] * shift[0]) + a[l]
+    end
+    return c
+end
+
+"""
     j(k, n, evaluate, x, shift)
 
 Evaluate the Taylor expansions in `x` at `shift` once per step. If the
@@ -147,19 +206,7 @@ function (j::Jet{T})(
         c = temporary!(j, k, n+i)
         if iszero(k)
             a = x[i]
-            if linear
-                # For a shift of the form u - τ only two terms of each
-                # product contribute. Start at the highest order so that
-                # c[r-1] is still available when computing c[r]. As in
-                # mul!, start each sum at zero to preserve signed zeros.
-                TS.zero!(c)
-                @inbounds for l in reverse(eachindex(a))
-                    for r in (j.degree-l):-1:1
-                        c[r] = (zero(T) + c[r-1] * shift[1]) + c[r] * shift[0]
-                    end
-                    c[0] = (zero(T) + c[0] * shift[0]) + a[l]
-                end
-            end
+            linear && linear_shift!(c, a, shift)
             # A product with a zero coefficient cannot be omitted if
             # the other factor is infinite or NaN.
             if !linear || !all(isfinite, c.coeffs)

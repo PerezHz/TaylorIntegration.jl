@@ -346,8 +346,19 @@ is omitted. As above, use `--reverse` to reverse the order of the methods.
 `nongravs!` model for the same asteroid over 0.1 years, with all three
 non-gravitational parameters initially zero. Use `current` for the method
 in NEOs.jl or `ir` for the experimental macro. Append `--jet-transport`
-for order two in nine variables. Use `-t 2` to run the threaded equations.
+for order two in nine variables or `--taylor1s` for order four along a
+single direction. Use `-t 2` to run the threaded equations.
+With `ir --direct`, call `NEOs.nongravs!(dx, x, p, t)` and let NEOs
+choose the method using `p.threads` and the number of threads. Julia can
+then compile both methods. By default the benchmark selects the method
+before compilation using `Val(false)` or `Val(true)`.
 Run each case in a fresh Julia process.
+
+Append `--ephemeris` to check the Taylor coefficients obtained with
+`evalpoly` against the serial evaluation of the solar system ephemeris
+in NEOs. Both methods use the same segment and active columns. The
+coefficients of the polynomials are copied before timing. The timing
+of `jetcoeffs!` includes the integration of one variable per column.
 
 ```sh
 julia --project=benchmark/taylorize_ir -t 1 -e \
@@ -369,6 +380,13 @@ and the solution and measures repeated calls to `jetcoeffs!` and `taylorinteg!`.
 
 ### PlanetaryEphemeris.jl
 
+[orientation.jl](orientation.jl) evaluates the DE430 model of Earth
+orientation at order 15 using the scalar equations and the rotation
+matrices in PlanetaryEphemeris. It checks the coefficients against
+`c2t_jpl_de430` and times both the in-place method and the computation
+of the Taylor coefficients for a system with the nine matrix entries
+as derivatives. Run it as below, replacing `de430.jl` by `orientation.jl`.
+
 [de430.jl](de430.jl) uses the J2000 initial conditions in PlanetaryEphemeris
 0.15.1, 354 bodies, 2,137 state variables and order 4. It checks the state
 and derivative coefficients at each order against generic integration and
@@ -387,19 +405,25 @@ julia --project=benchmark/taylorize_ir -t 1 -e \
     /path/to/environment
 ```
 
-Both prototypes call the original `PlanetaryEphemeris.DE430!` with the
-rules in [de430_model.jl](de430_model.jl). If a previous revision includes
-its own `de430_model.jl`, keep it next to its `TaylorizeIR.jl` to use the
+Both prototypes call the original `PlanetaryEphemeris.DE430!`.
+In [de430_model.jl](de430_model.jl) we use `@order_zero` for the
+inertia matrix, its time derivative and the Earth orientation matrix.
+The delayed positions and the time are known to all orders at the
+beginning of each step. In particular, the coefficient of order `k`
+of the derivative requires the coefficient of order `k+1` of the
+original expansion.
+
+If a previous revision includes its own `de430_model.jl`, keep it
+next to its `TaylorizeIR.jl` to use the
 corresponding rules. These use the package functions for the inertia and
 rotation matrices. Earlier prototypes used a separate rule to run the
 threaded loops on a single Julia thread. The IR macro now handles these
 loops directly. Use `-t 2` with `--ir --small` to check two threads.
 
-The rule for `apply` in this benchmark asks Julia to compile the call to
-`DE430!` separately from the loop over the orders. Without it Julia can
-inline the whole system in this loop, even though the same method is
-already needed at order zero. The arithmetic within the equations still
-uses the same rules. This choice only applies to the DE430 benchmark.
+The function `planet!` passes all its arguments to `DE430!` unchanged.
+In this case the macro lets Julia decide whether to inline the call.
+Compiling the equations separately allows Julia to use the same method
+at order zero and at the remaining orders.
 
 The inner expansion for the delayed tidal interactions uses the 11-body
 method of `jetcoeffs!` supplied by PlanetaryEphemeris. The outer expansion

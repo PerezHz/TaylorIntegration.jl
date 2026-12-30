@@ -3,17 +3,35 @@
 """
     TaylorizeIR.@order_zero f!
     TaylorizeIR.@order_zero f! i
+    TaylorizeIR.@order_zero f::Taylor1
+    TaylorizeIR.@order_zero f::Vector
+    TaylorizeIR.@order_zero f::Matrix
 
 Declare that a call to `f!` computes all the Taylor coefficients at
 order zero. Call `f!` with its original arguments, including any
 threaded loops in its definition. At the remaining orders return
 `nothing`, or the `i`-th argument if `f!` returns that argument.
 
+For a function returning a Taylor expansion or an array of Taylor
+expansions, indicate the result with `::Taylor1`, `::Vector` or `::Matrix`.
+Save the result at order zero and use it at the remaining orders.
+
 This applies to all positional methods of `f!`. The arguments needed
 for the computation must be known at order zero and the results must
 remain available throughout the step.
 """
 macro order_zero(f, i = nothing)
+    if Meta.isexpr(f, :(::))
+        length(f.args) == 2 && isnothing(i) || throw(ArgumentError("Expected f::R"))
+        op, R = f.args
+        R in (:Taylor1, :Vector, :Matrix) ||
+            throw(ArgumentError("Expected Taylor1, Vector or Matrix"))
+        return quote
+            @inline function (j::Jet)(k, n::Int, op::typeof($(esc(op))), args...)
+                return TaylorizeIR.at_order_zero(op, j, k, n, $R, args...)
+            end
+        end
+    end
     isnothing(i) || (i isa Int && i > 0) ||
         throw(ArgumentError("Expected a positive argument index"))
     result = isnothing(i) ? nothing : :(args[$i])
@@ -130,10 +148,14 @@ for op in (:+, :-, :*, :/)
         a isa Taylor1 && check_order(j, a, k)
         b isa Taylor1 && check_order(j, b, k)
         c = isnothing(dest) ? temporary!(j, k, n+1, U) : dest
-        # For polynomial coefficients the operations on the polynomials can
-        # take much longer to compile if repeated at every call site.
+        # In jet transport even a Real coefficient can be a polynomial.
+        # Compiling the loop in mul! separately avoids repeating it for
+        # every product of two Taylor expansions in the equations.
         if U <: TS.AbstractSeries
             $rule(c, a, b, k)
+        elseif $op === (*) && a isa Taylor1 && b isa Taylor1 &&
+                !(U <: Union{AbstractFloat,Complex})
+            @noinline $rule(c, a, b, k)
         else
             @inline $rule(c, a, b, k)
         end
@@ -229,7 +251,17 @@ for op in (:+, :-, :exp, :expm1, :log, :log1p, :zero, :one, :deg2rad, :rad2deg)
         is_coefficient(j, a) && return polynomial!(j, k, n, $rule, a)
         check_order(j, a, k)
         c = temporary!(j, k, n+1, T)
-        $rule(c, a, k)
+        if $op === one && a === j.time
+            if iszero(k)
+                $rule(c, a, k)
+                for i in 1:j.degree
+                    TS.zero!(c, i)
+                end
+                push!(j.shifts, c => false)
+            end
+        else
+            $rule(c, a, k)
+        end
         return c, n+1
     end
 end
@@ -356,7 +388,11 @@ uses a shorter recursion relation and requires no auxiliary expansion.
     check_order(j, a, k)
     c = isnothing(dest) ? temporary!(j, k, n+1, T) : dest
     if T <: TS.NumberNotSeries && r == 2
-        @inline TS.sqr!(c, a, zero(T), k)
+        if T <: Union{AbstractFloat,Complex}
+            @inline TS.sqr!(c, a, zero(T), k)
+        else
+            TS.sqr!(c, a, zero(T), k)
+        end
         return c, n+1
     end
     if iszero(TS.constant_term(a[0]))
@@ -409,3 +445,34 @@ end
 @inline (j::Jet)(k, n::Int, ::typeof(TS.constant_term), a::Taylor1) = (a[0], n)
 (j::Jet)(k, n::Int, ::Union{typeof(getproperty),typeof(getfield),typeof(getindex)}, a::Taylor1, i) =
     throw(ArgumentError("Use constant_term to inspect a Taylor expansion"))
+
+"""
+    (j::Jet)(k, n, evalpoly, x, p)
+
+Evaluate a polynomial in `x` using Horner's method. For a polynomial
+in the time, compute all the coefficients at order zero, as in a
+delayed evaluation. Otherwise use `muladd` at each order.
+"""
+@inline function (j::Jet{T,S})(
+    k, n::Int, ::typeof(evalpoly), x::Taylor1{S}, p::Union{Vector{S},Tuple{Vararg{S}}},
+) where {T,S<:AbstractFloat}
+    length(p) <= 1 && return p[1], n
+    if complete(j, x)
+        check_order(j, x, k)
+        c = temporary!(j, k, n+1, S)
+        if iszero(k)
+            linear = j.degree > 0 && findlast(x) <= 1
+            linear && linear_shift!(c, p, x)
+            if !linear || !all(isfinite, c.coeffs)
+                TS.identity!(c, evalpoly(x, p))
+            end
+            push!(j.shifts, c => false)
+        end
+        return c, n+1
+    end
+    y, n = j(k, n, muladd, x, p[end], p[end-1])
+    for i in length(p)-2:-1:1
+        y, n = j(k, n, muladd, x, y, p[i])
+    end
+    return y, n
+end

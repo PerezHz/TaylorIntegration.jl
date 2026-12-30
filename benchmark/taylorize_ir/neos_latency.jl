@@ -10,7 +10,12 @@ include("neos_model.jl")
 TaylorizeIR.@order_zero NEOs.t2c_earth! 1
 
 const threaded = Threads.threadpoolsize() > 1
-TaylorizeIR.@taylorize nongravs!(dx, x, p, t) = NEOs.nongravs!(Val(threaded), dx, x, p, t)
+if "--direct" in ARGS
+    # Let the model choose between its serial and threaded methods.
+    TaylorizeIR.@taylorize nongravs!(dx, x, p, t) = NEOs.nongravs!(dx, x, p, t)
+else
+    TaylorizeIR.@taylorize nongravs!(dx, x, p, t) = NEOs.nongravs!(Val(threaded), dx, x, p, t)
+end
 
 # Build the dynamical parameters without compiling either specialized
 # method of jetcoeffs! in the constructor of PropagationBuffer.
@@ -27,7 +32,9 @@ jd0 = 2460000.5
 q0 = [-9.759018085743707E-01, 3.896554445697074E-01, 1.478066121706831E-01,
       -9.071450085084557E-03, -9.353197026254517E-03, -5.610023032269034E-03,
       0.0, 0.0, 0.0]
-x0 = if "--jet-transport" in ARGS
+x0 = if "--taylor1s" in ARGS
+    q0 .+ 1e-8 * NEOs.Taylor1S(Float64, Val(5))
+elseif "--jet-transport" in ARGS
     sp = JetSpace(order=2, variables=[Symbol(:u, i) for i in eachindex(q0)])
     q0 .+ 1e-8 .* variables(sp)
 else
@@ -67,3 +74,29 @@ solve = @benchmark taylorinteg!(Val(false), $f, $x0, 0.0, $tf, $(params.abstol),
 @assert sol.t == ref.t && sol.x == ref.x
 @show length(sol.t)-1 median(coeffs).time/1e3 median(coeffs).allocs
 @show median(solve).time/1e3 median(solve).allocs
+
+if "--ephemeris" in ARGS
+    # Use the coefficients of each polynomial in the active segment.
+    TaylorizeIR.@taylorize function ephemeris!(dx, x, polynomials, t)
+        for i in eachindex(dx)
+            dx[i] = evalpoly(t, polynomials[i])
+        end
+        return nothing
+    end
+
+    y = p.sseph
+    time = first(TI.init_expansions(t0, q0, params.order))
+    ind, δt = NEOs.ephemeristime(y, time)
+    polynomials = [collect(y.eph.p[ind, i].coeffs) for i in y.active]
+    state = TI.init_expansions(δt, zeros(length(y.active)), params.order)
+    rv = TI._allocate_jetcoeffs!(Val(ephemeris!), state..., polynomials)
+    @assert rv isa TaylorizeIR.Jet
+    TI.jetcoeffs!(Val(ephemeris!), state..., polynomials, rv)
+    NEOs._evaluate_ephemeris!(Val(false), y, ind, δt)
+    @assert all(state[3][i][k] == y.ephT[col][k]
+        for (i, col) in enumerate(y.active) for k in 0:params.order-1)
+
+    @show length(y.active) length(rv.tmp)
+    @btime NEOs._evaluate_ephemeris!(Val(false), $y, $ind, $δt)
+    @btime TI.jetcoeffs!(Val(ephemeris!), $state..., $polynomials, $rv)
+end

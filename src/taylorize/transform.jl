@@ -78,6 +78,7 @@ end
     end
     ir = IR(meta)
     f = first(IRTools.arguments(ir))
+    inputs = IRTools.arguments(ir)[2:end]
     # Turn f(args...) into (value, n) = apply(j, k, n, f, args...). A local
     # variable lets Julia propagate constant offsets and carry the offset
     # over loop iterations and branches without changing their control flow.
@@ -132,7 +133,13 @@ end
         # Going through apply here can lose the type of the offset inside
         # a function with captured variables.
         # Julia passes f itself to the method for keyword arguments.
-        direct = (operands[1] isa GlobalRef && operands[1].mod === Core) || f in operands
+        # Let Julia decide whether to inline calls to another method
+        # of the same function or calls that forward all arguments.
+        # Inlining a large system can compile it twice, for order zero
+        # and for the remaining orders.
+        direct = (operands[1] isa GlobalRef && operands[1].mod === Core) ||
+            f in operands || operands[1] === GlobalRef(meta.method.module, meta.method.name) ||
+            isequal(@view(operands[2:end]), inputs)
         call = direct ? Expr(:call, IRTools.self, k, n, operands...) :
             Expr(:call, apply, IRTools.self, k, n, operands...)
         if length(operands) == 3 && haskey(targets, v) &&

@@ -434,6 +434,21 @@ If the function returns `y`, use `@order_zero ephemeris! 1` instead.
 The integer gives the position of the argument returned by the
 function. At the remaining orders the call gives the same `y`.
 
+If the function returns a new Taylor expansion, a vector or a matrix
+of Taylor expansions, we can indicate the type of the result. For
+example, suppose that `rotation(t)` returns a rotation matrix at time
+`t`. With
+
+```julia
+@order_zero rotation::Matrix
+```
+
+the method of `jetcoeffs!` evaluates `rotation(t)` once at the beginning
+of each step and saves the Taylor expansions of the matrix entries.
+Use `::Taylor1` for a single expansion and `::Vector` for a vector.
+The order and the type of the coefficients must be the same as those
+of the dependent variables.
+
 This declaration applies to all positional methods of the function.
 The quantities needed for the computation must be known at order zero
 and the result must remain available throughout the step. In particular,
@@ -442,6 +457,7 @@ coefficients of the dependent variables.
 
 The original function is called at order zero, including any threaded
 loops in its definition. If the only operation in a threaded loop is a
-call to such a function, the method of `jetcoeffs!` can also omit the
-loop at the remaining orders. A loop which also computes a derivative
-still runs at each order.
+call to a function such as `ephemeris!` which stores the result in one
+of its arguments, the method of `jetcoeffs!` can also omit the loop at
+the remaining orders. A loop which also computes a derivative still
+runs at each order.

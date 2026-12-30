@@ -232,6 +232,11 @@ end
 
 # Initialized arrays and slices
 
+# Sorting a vector of indices uses no Taylor expansions. Keep the temporary
+# arrays of the sorting algorithm local to Base.Sort.
+@inline (j::Jet)(k, n::Int, f::Union{typeof(sort),typeof(sort!)}, a::Vector{<:Integer}) =
+    (f(a), n)
+
 """
     (j::Jet)(k, n, zeros, S, dims...)
     (j::Jet)(k, n, ones, S, dims...)
@@ -312,9 +317,24 @@ Return the value of `x` at index `i` and the updated `n`. For a dotted
 call, use the same recursion relations as for the corresponding scalar call.
 """
 @inline broadcast_value(j, k, n, x, i) = (BC._broadcast_getindex(x, i), n)
-@inline function broadcast_value(j, k, n, b::BC.Broadcasted, i)
+@inline function broadcast_value(j::Jet{T}, k, n, b::BC.Broadcasted, i) where {T}
     args, m = broadcast_args(j, k, n, b.args, i)
-    return apply(j, k, m, b.f, args...)
+    result = apply(j, k, m, b.f, args...)
+    # A constant matrix A is often written as A .* one(t). Its derivative
+    # can require the next coefficient already at order zero.
+    if b.f === (*) && args isa Union{Tuple{Real,Taylor1{T}},Tuple{Taylor1{T},Real}}
+        if iszero(k) && complete(j, args)
+            c = result[1]
+            for l in 1:j.degree
+                TS.mul!(c, args..., l)
+            end
+            push!(j.complete, c => false)
+        end
+        # A scalar dotted product can be followed by an addition. Keep
+        # the complete expansion separate from the sum.
+        return result[1], result[2]
+    end
+    return result
 end
 
 """
@@ -373,6 +393,71 @@ end
         throw(ArgumentError("Unsupported broadcast result type $R"))
     dest = workspace!(j, k, size(b), R)
     return j(k, n, BC.materialize!, dest, b)
+end
+
+# Matrix operations
+
+# Use the same temporary arrays as in A .+ B and A .- B. The two
+# matrices must have the same size, including dimensions of length one.
+@inline function (j::Jet{T})(
+    k, n::Int, f::Union{typeof(+),typeof(-)}, a::Matrix{Taylor1{T}}, b::Matrix{Taylor1{T}},
+) where {T}
+    size(a) == size(b) || throw(DimensionMismatch("Inconsistent matrix dimensions"))
+    return j(k, n, BC.materialize, BC.broadcasted(f, a, b))
+end
+
+# Use the methods of LinearAlgebra for other matrix products.
+@inline (j::Jet)(k, n::Int, f::typeof(*), a::AbstractMatrix,
+    b::AbstractVecOrMat) = (f(a, b), n)
+
+"""
+    (j::Jet)(k, n, *, a::Matrix, b::VecOrMat)
+
+Compute the coefficient of order `k` of each entry of `a * b`. Reserve
+one Taylor expansion per entry and accumulate the products as in
+`TaylorSeries.matmul!`.
+"""
+function (j::Jet{T})(
+    k, n::Int, ::typeof(*), a::Matrix{Taylor1{T}}, b::VecOrMat{Taylor1{T}},
+) where {T<:AbstractFloat}
+    size(a, 2) == size(b, 1) || throw(DimensionMismatch("Inconsistent matrix dimensions"))
+    for x in a
+        check_order(j, x, k)
+    end
+    for x in b
+        check_order(j, x, k)
+    end
+    c = workspace!(j, k, (size(a, 1), Base.tail(size(b))...))
+    for col in axes(c, 2), row in axes(c, 1)
+        n += 1
+        z = temporary!(j, k, n)
+        z[k] = zero(T)
+        @inbounds for l in axes(a, 2)
+            TS.muladd!(z, a[row, l], b[l, col], k)
+        end
+        c[row, col] = z
+    end
+    return (; workspace = c, n)
+end
+
+"""
+    (j::Jet)(k, n, inv, a::Matrix{<:Taylor1})
+
+Compute the inverse of `a` once per step when all the coefficients are
+known at order zero. The zeros outside the diagonal of the inverse of
+a diagonal matrix may have order zero. Give these entries the same
+order as the original expansions.
+"""
+function (j::Jet{T})(k, n::Int, ::typeof(inv), a::Matrix{Taylor1{T}}) where {T}
+    return at_order_zero(j, k, n, Matrix, a) do a
+        b = inv(a)
+        for i in eachindex(b)
+            if iszero(order(b[i])) && iszero(b[i])
+                b[i] = zero(a[i])
+            end
+        end
+        return b
+    end
 end
 
 # Sums and products

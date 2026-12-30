@@ -54,6 +54,8 @@ end
     return nothing
 end
 
+@taylorize forward_pendula!(dx, x, n, t) = pendula!(dx, x, n, t)
+
 @taylorize function independent!(dx, x, p, t)
     @inbounds @simd for i in eachindex(x)
         dx[i] = x[i]^2 + sin(x[i] + t)
@@ -68,6 +70,7 @@ end
         check_coefficients(riccati, T(1), T(3), 16)
         check_coefficients(pendula!, x0, 2, 1)
         check_coefficients(pendula!, x0, 2, 16)
+        check_coefficients(forward_pendula!, x0, 2, 16)
         check_coefficients(independent!, x0, nothing, 16)
         sol = taylorinteg(riccati, T(1), zero(T), one(T), 16, eps(T), T(3))
         @test eltype(sol.x) == T
@@ -96,6 +99,38 @@ end
         @test sol.tevents ≈ ref.tevents
         @test sol.xevents ≈ ref.xevents
     end
+end
+
+@taylorize polynomial(x, p, t) = x * evalpoly(t, p)
+
+@testset "Polynomial evaluation" begin
+    p = [0.3, 1.2, -0.5, 0.75]
+    j = check_coefficients(polynomial, 0.25, Tuple(p), 8; t0 = 0.75)
+    x = Taylor1([0.1, -0.2, 0.3], 8)
+    for coeffs in ([2.0], (2.0,), p, Tuple(p))
+        y = evalpoly(x, coeffs)
+        for k in 0:8
+            z, _ = j(k, 0, evalpoly, x, coeffs)
+            @test length(coeffs) == 1 ? z === y : z[k] == y[k]
+        end
+    end
+    @test_throws DimensionMismatch j(0, 0, evalpoly, Taylor1(7), p)
+    # The polynomial in the time can have higher degree than the solution.
+    for t in (Taylor1([0.125, -0.5], 4), Taylor1([0.5, 1.0, -0.25], 4))
+        jt = TI.TaylorizeIR.Jet(t, Taylor1{Float64}[])
+        for a in (p, repeat(p, 3), [1.0, Inf, 2.0])
+            y = evalpoly(t, a)
+            z, n = jt(0, 0, evalpoly, t, a)
+            @test n == 1
+            @test all(isequal(z[k], y[k]) for k in eachindex(z))
+        end
+    end
+    t = Taylor1([0.75])
+    j0 = TI.TaylorizeIR.Jet(t, Taylor1{Float64}[])
+    @test first(j0(0, 0, evalpoly, t, p)) == evalpoly(t, p)
+    u = only(variables(JetSpace(order = 2, variables = [:u])))
+    rv = check_coefficients(polynomial, 0.25 + u, Tuple(p), 8; t0 = -0.5)
+    @test !isempty(rv.times)
 end
 
 @taylorize total(x, p, t) = x + sum(p)
@@ -233,11 +268,30 @@ end
     return nothing
 end
 
+@taylorize function matrix_product!(dx, x, p, t)
+    a = p[1] .+ t
+    b = t .* p[2]
+    c = a * b
+    dx .= (c + c - c) * x
+    return nothing
+end
+
 @testset "Temporary arrays" begin
     x0 = [0.2, -0.7, -0.1, 0.9]
     check_coefficients(phases!, x0, nothing, 12)
     check_coefficients(slices!, x0, nothing, 12)
     check_coefficients(coupled!, x0, 2, 12)
+    for T in (Float32, Float64)
+        a = T[1 2 3; -1 0 1]
+        b = T[1 2; 0 1; 2 -1]
+        x = T[0.25, 0.5]
+        j = check_coefficients(matrix_product!, x, (a, b), 8)
+        t = Taylor1(T, 8)
+        @test_throws DimensionMismatch j(0, 0, +, a .+ t, a[:, 1:1] .+ t)
+        args = TI.init_expansions(zero(T), x, 8)
+        @test_throws DimensionMismatch TI._allocate_jetcoeffs!(
+            Val(matrix_product!), args..., (a, a))
+    end
     output = TI.NonDenseOutput()
     cache = TI.init_cache(output, 0.0, x0, 100, 12, coupled!, 1)
     @test cache.parse_eqs === Val(true)
@@ -484,6 +538,66 @@ end
         # The result of rates! is available at all subsequent orders.
         @test all(i -> args[2][i][degree] ≈ x0[i] * p.rates[i]^degree / factorial(degree),
             eachindex(x0))
+    end
+end
+
+const matrix_calls = Ref(0)
+function time_matrix(t)
+    matrix_calls[] += 1
+    return [one(t) sin(t); zero(t) one(t)]
+end
+
+function time_derivative(a)
+    c = zero(a)
+    TI.TaylorSeries.differentiate!(c, a)
+    return c
+end
+
+@order_zero time_matrix::Matrix
+@order_zero time_derivative::Taylor1
+
+time_vector(t, n) = [i * t for i in 1:n]
+@order_zero time_vector::Vector
+@taylorize sum_times(x, n, t) = sum(time_vector(t, n))
+
+@taylorize function matrix_rates!(dx, x, p, t)
+    a = p .* one(t)
+    b = time_matrix(t)
+    r = (inv(a) * time_derivative.(b) + time_derivative.(a)) * x
+    for i in sort!(collect(2:-1:1))
+        dx[i] = r[i]
+    end
+    return nothing
+end
+
+@testset "Taylor expansions evaluated at order zero" begin
+    p = [2.0 0.0; 0.0 1.0]
+    x0 = [1.0, 2.0]
+    args = TI.init_expansions(0.0, x0, 8)
+    rv = TI._allocate_jetcoeffs!(Val(matrix_rates!), args..., p)
+    @test_throws ArgumentError rv(0, 0, time_matrix, first(args[2]))
+    @test_throws ArgumentError rv(0, 0, inv, hcat(args[2], reverse(args[2])))
+    @test_throws ArgumentError macroexpand(@__MODULE__, :(@order_zero time_matrix::Float64))
+    for t0 in (0.0, 0.25)
+        # A temporary may still contain coefficients from a previous step.
+        for a in rv.tmp
+            a[1] = 1.0
+        end
+        t, x, dx = TI.init_expansions(t0, x0, 8)
+        matrix_calls[] = 0
+        TI.jetcoeffs!(Val(matrix_rates!), t, x, dx, p, rv)
+        @test matrix_calls[] == 1
+        @test x[1] ≈ 1 - sin(t0) + sin(t)
+        @test x[2] == 2
+    end
+
+    # The number of entries can change from one step to the next.
+    args = TI.init_expansions(0.5, 1.0, 8)
+    rv = TI._allocate_jetcoeffs!(Val(sum_times), args..., 2)
+    for n in (2, 3, 1)
+        t, x = TI.init_expansions(0.5, 1.0, 8)
+        TI.jetcoeffs!(Val(sum_times), t, x, n, rv)
+        @test x == 1 + sum(1:n) * (t^2 - 0.25) / 2
     end
 end
 
