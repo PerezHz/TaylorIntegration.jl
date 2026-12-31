@@ -30,20 +30,9 @@ Modules = [TaylorIntegration]
 Public = false
 ```
 
-### Taylor coefficients from Julia's intermediate representation
-
-```@docs
-TaylorIntegration.TaylorizeIR
-```
-
-```@autodocs
-Modules = [TaylorIntegration.TaylorizeIR]
-Public = false
-```
-
 ## Index
 
 ```@index
-Pages = ["api.md"]
+Pages = ["api.md", "taylorize_ir_api.md"]
 Order = [:function]
 ```
