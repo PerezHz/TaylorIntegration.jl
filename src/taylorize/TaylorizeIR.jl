@@ -177,20 +177,33 @@ include("rules.jl")
 include("arrays.jl")
 include("nested.jl")
 include("threads.jl")
-include("transform.jl")
 
 """
     evaluate_order!(j, k, n, f!, x, params, t)
 
 Evaluate the equations of motion at order `k`, starting with `n` temporary
-Taylor expansions already in use.
+Taylor expansions already in use. Return the derivatives and the updated
+value of `n`. For a system with fixed indices the derivatives can be
+returned as a tuple.
 """
 # Pass both k and n as arguments so that Julia need not infer the equations
 # again for their initial values. Inlining still allows Julia to combine
 # successive increments of n and omit calls to grow! at higher orders.
-Base.@constprop :none @inline function evaluate_order!(j, k, n, f::F, x, params::P, t) where {F,P}
-    return @inline j(k, n, f, j.rhs, x, params, t)
+Base.@constprop :none @inline function evaluate_order!(
+    j::Jet{T}, k, n, f::F, x, params::P, t,
+) where {T,F,P}
+    # solcoeff! can save numerical coefficients of the derivative in the
+    # same loop. Higher nested expansions need a copy of their coefficients.
+    if j.rhs isa Vector && (T <: TS.NumberNotSeries ||
+            (T <: Union{Taylor1,TaylorN} && TS.numtype(j.aux[0]) <: TS.NumberNotSeries))
+        result = @inline j(k, n, evaluate_order!, f, j.rhs, x, params, t)
+        isnothing(result) || return result
+    end
+    _, n = @inline j(k, n, f, j.rhs, x, params, t)
+    return j.rhs, n
 end
+
+include("transform.jl")
 
 """
     initial_order!(j, f!, x, params, t)
@@ -200,7 +213,9 @@ method when allocating the auxiliary variables and at the beginning of
 each integration step.
 """
 @noinline function initial_order!(j, f::F, x, params::P, t) where {F,P}
-    return evaluate_order!(j, 0, 0, f, x, params, t)
+    rhs, n = evaluate_order!(j, 0, 0, f, x, params, t)
+    rhs isa Tuple && checkbounds(j.rhs, length(rhs))
+    return rhs, n
 end
 
 """
@@ -277,35 +292,38 @@ function coefficients!(f::F, t, x, params::P, j) where {F,P}
     return nothing
 end
 
-function coefficients!(f::F, t, x, dx, params::P, j::Jet{T}) where {F,P,T}
-    rhs = j.rhs
+function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
+    local rhs
     reset!(j, t)
     init_rhs!(j, x, dx)
-    indices = eachindex(x, dx, rhs)
+    indices = eachindex(x, dx, j.rhs)
     iszero(j.degree) && return nothing
-    # solcoeff! visits each coefficient of the polynomial in the initial
-    # perturbation. If these are numbers, save them in dx at the same time.
-    # Higher nested expansions require a copy of their coefficient arrays.
-    save_in_loop = T <: Taylor1 && TS.numtype(j.aux[0]) <: TS.NumberNotSeries
     count = (0, 0, 0)
     for k in 0:j.degree-1
         j.used = j.ntime = 0
-        _, n = if iszero(k)
+        rhs, n = if iszero(k)
             initial_order!(j, f, x, params, t)
         else
             evaluate_order!(j, k, 0, f, x, params, t)
         end
         count = check_count(k, (n, j.used, j.ntime), count)
-        @inbounds for i in indices
+        if rhs isa Tuple
+            # Use any unassigned derivatives before updating dx. Two
+            # entries of dx may have the same array of coefficients.
+            @inbounds for i in length(rhs)+1:length(dx)
+                TI.solcoeff!(x[i], dx[i], k + 1)
+            end
+        end
+        @inbounds for i in (rhs isa Tuple ? eachindex(rhs) : indices)
             check_order(j, rhs[i], k)
-            if save_in_loop
+            if rhs isa Tuple
                 TI.solcoeff!(x[i], rhs[i], k + 1, dx[i])
             else
                 TI.solcoeff!(x[i], rhs[i], k + 1)
             end
         end
     end
-    save_in_loop && return nothing
+    rhs isa Tuple && return nothing
     # Only the coefficients of orders 0 through degree-1 have been computed.
     for i in indices
         # Taylor polynomials have their own coefficient arrays.

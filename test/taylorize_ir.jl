@@ -916,6 +916,70 @@ end
     check_coefficients(scalar, z, x -> abs(x) * x, 12; t0 = 0.0)
 end
 
+@taylorize function reversed!(dx, x, p, t)
+    dx[2] = x[1]^2
+    dx[1] = t - x[1]
+    return (t, x)
+end
+
+@taylorize function dependent!(dx, x, p, t)
+    dx[2] = dx[1]
+    dx[1] = x[1]
+    return nothing
+end
+
+@taylorize function prescribed!(dx, x, p, t)
+    dx[1] = sin(t)
+    return nothing
+end
+@order_zero prescribed!
+
+@testset "Tuples of derivatives" begin
+    for T in (Float32, Float64)
+        x0 = T[0.25, 0.5]
+        t, x, dx = TI.init_expansions(zero(T), x0, 8)
+        # The order of the assignments and the return value of the equations
+        # do not affect the order of the derivatives.
+        rv = check_coefficients(reversed!, x0, nothing, 8)
+        rhs, _ = TI.TaylorizeIR.initial_order!(rv, reversed!, x, nothing, t)
+        @test rhs isa NTuple{2,Taylor1{T}}
+        args = TI.init_expansions(zero(T), x0[1:1], 8)
+        @test_throws BoundsError TI._allocate_jetcoeffs!(Val(reversed!), args..., nothing)
+
+        # Use the method of Jet supplied by @order_zero.
+        rv = TI._allocate_jetcoeffs!(Val(prescribed!), t, x, dx, nothing)
+        rhs, n = TI.TaylorizeIR.initial_order!(rv, prescribed!, x, nothing, t)
+        @test rhs === rv.rhs
+        @test iszero(n)
+
+        # Only the first derivative is assigned by linear!. The second
+        # must use the original value, even if the two entries coincide.
+        dx[1][8] = T(3)
+        dx[1][0] = T(2)
+        dx[2] = dx[1]
+        rv = TI._allocate_jetcoeffs!(Val(linear!), t, x, dx, one(T))
+        TI.jetcoeffs!(Val(linear!), t, x, dx, one(T), rv)
+        @test dx[1][8] == 3
+        @test x[2][1] == 2
+        @test dx[1][0] == x0[1]
+    end
+
+    u = only(variables(JetSpace(order = 2, variables = [:u])))
+    for a in (0.25, 0.25 + Taylor1(2), 0.25 + u)
+        x0 = [a, zero(a)]
+        t, x, dx = TI.init_expansions(0.0, x0, 8)
+        rv = check_coefficients(oscillator!, x0, nothing, 8; t0 = 0.0)
+        rhs, _ = TI.TaylorizeIR.initial_order!(rv, oscillator!, x, nothing, t)
+        @test rhs isa Tuple
+
+        # The second derivative is the first one before the assignment.
+        rv = TI._allocate_jetcoeffs!(Val(dependent!), t, x, dx, nothing)
+        TI.jetcoeffs!(Val(dependent!), t, x, dx, nothing, rv)
+        @test dx[1][0] == a
+        @test iszero(x[2][1])
+    end
+end
+
 @testset "Arrays of derivatives" begin
     t = Taylor1(Rational{Int}, 5)
     x = [Taylor1(a, 5) for a in [1.0 2.0; 3.0 4.0]]
@@ -1001,7 +1065,11 @@ end
     # Taylor expansion. Neither may share coefficients with the derivative.
     t, x, dx = TI.init_expansions(0.0, q0, 12)
     rv = TI._allocate_jetcoeffs!(Val(pendula!), t, x, dx, 1)
+    # jetcoeffs! computes only orders 0 through 11 of each derivative.
+    dx[1][12][1][1] = 2.0
     TI.jetcoeffs!(Val(pendula!), t, x, dx, 1, rv)
+    @test dx[1][12][1][1] == 2.0
+    @test all(k -> dx[1][k] == x[2][k], 0:11)
     saved = deepcopy(dx)
     TI.TaylorSeries.zero!(x[2][0])
     @test dx[1] == saved[1]
@@ -1010,6 +1078,9 @@ end
 
     # A change of variables or of variational order requires a new cache.
     other = JetSpace(order = 4, variables = [:a, :b])
+    bad_dx = deepcopy(dx)
+    bad_dx[2].coeffs[3] = first(variables(other))
+    @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), t, x, bad_dx, 1, rv)
     for q in (variables(other), variables(sp; order = 2))
         args = TI.init_expansions(0.0, q, 12)
         @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), args..., 1, rv)

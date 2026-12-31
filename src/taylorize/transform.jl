@@ -72,10 +72,15 @@ end
 # Retrieve Julia's intermediate representation of f(args...) so that the
 # same method is used with or without the macro, including typed arguments.
 @dynamo function (j::Jet)(args...)
+    # Only the outer call can return the derivatives in place of the value
+    # of f!. Return nothing to evaluate_order! to use the usual method of j.
+    derivatives = args[3] === typeof(evaluate_order!)
+    derivatives && (args = (args[1], args[2], args[4:end]...))
     meta = IRTools.meta(Tuple{args[3:end]...})
     # Leave Julia's thread pool queries to Julia. The loop itself has
     # a method of Jet and its body belongs to the calling module.
     if meta === nothing || meta.method.module in (Base, Core, Threads)
+        derivatives && return :(return nothing)
         call = Expr(:call, [:(args[$i]) for i in 3:length(args)]...)
         return quote
             $(Expr(:meta, :inline))
@@ -83,10 +88,12 @@ end
         end
     end
     if meta.method.module === TS
+        derivatives && return :(return nothing)
         msg = "No Taylor coefficient rule for $(meta.method.name)"
         return :(throw(ArgumentError($msg)))
     end
     ir = IR(meta)
+    derivatives && length(IRTools.blocks(ir)) != 1 && return :(return nothing)
     f = first(IRTools.arguments(ir))
     inputs = IRTools.arguments(ir)[2:end]
     # Turn f(args...) into (value, n) = apply(j, k, n, f, args...). A local
@@ -126,6 +133,18 @@ end
             rhs = v
         end
     end
+    if derivatives
+        # Each use of dx must be a single assignment to a different index
+        # in 1:d. This excludes reading dx or passing it to another function.
+        dx = first(inputs)
+        outputs = Dict(i => v for (a, i, v) in values(targets) if a === dx && i isa Int)
+        isempty(outputs) && return :(return nothing)
+        length(outputs) == get(uses, dx, 0) || return :(return nothing)
+        all(haskey(outputs, i) for i in 1:length(outputs)) || return :(return nothing)
+        # Respect a more specific method of Jet for f!, e.g., @order_zero.
+        rule = IRTools.meta(Tuple{j, args...})
+        rule !== nothing && rule.method.sig === Tuple{Jet,Vararg{Any}} || return :(return nothing)
+    end
     results = Dict{Variable,Variable}()
     checked = Dict{QuoteNode,Variable}()
     for (v, st) in ir
@@ -153,7 +172,9 @@ end
                 operands[1] === GlobalRef(meta.method.module, meta.method.name))
         call = direct ? Expr(:call, IRTools.self, k, n, operands...) :
             Expr(:call, apply, IRTools.self, k, n, operands...)
-        if length(operands) == 3 && haskey(targets, v) &&
+        if derivatives && operands[1] === GlobalRef(Base, :setindex!) && operands[2] === dx
+            call = Expr(:call, expansion!, IRTools.self, k, n, operands[3])
+        elseif length(operands) == 3 && haskey(targets, v) &&
                 array_uses[targets[v][1]] == 1 && haskey(results, targets[v][1])
             a, i, assignment = targets[v]
             call = Expr(:call, assign_binary!, IRTools.self, k, n, results[a], i, operands...)
@@ -197,7 +218,12 @@ end
     end
     for b in IRTools.blocks(ir), br in IRTools.branches(b)
         IRTools.isreturn(br) || continue
-        br.args[1] = push!(b, Expr(:call, Core.tuple, br.args[1], n))
+        value = br.args[1]
+        if derivatives
+            value = push!(b, Expr(:call, Core.tuple, (outputs[i] for i in 1:length(outputs))...))
+        end
+        br.args[1] = push!(b, Expr(:call, Core.tuple, value, n))
     end
+    derivatives && IRTools.argument!(ir; at=3) # evaluate_order!
     return ir
 end
