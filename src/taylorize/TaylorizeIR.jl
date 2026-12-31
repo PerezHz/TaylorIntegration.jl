@@ -313,7 +313,7 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
 end
 
 """
-    TaylorIntegration.TaylorizeIR.@taylorize expr
+    @taylorize expr
 
 Define the equations of motion and the corresponding methods of
 `TaylorIntegration.jetcoeffs!` and `TaylorIntegration._allocate_jetcoeffs!`.

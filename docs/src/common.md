@@ -273,9 +273,9 @@ a sensible alternative for high-accuracy integrations of non-stiff ODEs in some 
 Finally, as mentioned above, a crucial way in which `TaylorIntegration`
 provides high accuracy at competitive speeds is through the use of
 the [`@taylorize`](@ref) macro; see
-[this section](@ref taylorize) for details. Currently, `TaylorIntegration`
-supports the use of `@taylorize` via the common interface with
-`DifferentialEquations` only for in-place `ODEProblem`.
+[this section](@ref taylorize) for details. We can use `@taylorize` via the common
+interface for a single ODE of the form `f(u, p, t)` or a system of ODEs
+of the form `f!(du, u, p, t)`.
 
 
 ### [References and notes](@id refsPCR3BP)

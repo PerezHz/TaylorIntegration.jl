@@ -37,9 +37,9 @@ for (label, f, g, x, p, tf) in problems()
         x = x isa Number ? x + only(δ) : x + δ
     end
     variants = if isdefined(Previous, :TaylorizeIR)
-        (current = f, previous = getfield(Previous, nameof(g)), ir = g)
+        (legacy = f, previous = getfield(Previous, nameof(g)), ir = g)
     else
-        (current = f, ir = g)
+        (legacy = f, ir = g)
     end
     parsed = !(f in (Parsed.nested!, Parsed.nbody!, Parsed.kuramoto!))
     sol = compare(label, variants, x, p, tf; parsed)

@@ -76,8 +76,8 @@ abstract type AbstractRetAlloc{T<:Number} end
 """
     RetAlloc{T <: Number}
 
-Struct related to the returned variables that are pre-allocated when
-`@taylorize` is used.
+Auxiliary variables allocated by the expression parser used by
+`@taylorize_legacy` and `@taylorize2`.
     - `v0`   : Array{T,1}
     - `v1`   : Vector{Array{T,1}}
     - `v2`   : Vector{Array{T,2}}

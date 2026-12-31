@@ -3,7 +3,7 @@
 module TestTaylorizeIR
 
 using TaylorIntegration
-using TaylorIntegration.TaylorizeIR: @taylorize, @order_zero
+using TaylorIntegration.TaylorizeIR: @order_zero
 using Test
 
 const TI = TaylorIntegration
@@ -381,6 +381,7 @@ end
     x0 = [0.25, 0.5]
     args = TI.init_expansions(0.0, x0, 12)
     inner = TI._allocate_jetcoeffs!(Val(oscillator!), args..., nothing)
+    @test inner isa TI.TaylorizeIR.Jet
     rv = check_coefficients(delayed!, x0, (inner, 0.25), 12)
     for t0 in (0.5, -0.25)
         check_coefficients(delayed!, x0 .+ t0, (inner, 0.5), 12; t0, rv)

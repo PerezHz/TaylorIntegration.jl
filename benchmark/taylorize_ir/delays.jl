@@ -2,9 +2,8 @@
 
 import TaylorIntegration.TaylorSeries
 
-# As in DE430!, use an existing method of jetcoeffs! to compute the
-# expansion needed for the time delays.
-TaylorIntegration.@taylorize function oscillator!(dx, x, p, t)
+# Use the same inner method of jetcoeffs! in both integrations.
+TaylorIntegration.@taylorize_legacy function oscillator!(dx, x, p, t)
     dx[1] = x[2]
     dx[2] = t - x[1]
     return nothing

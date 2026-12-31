@@ -66,7 +66,7 @@ function check_allocations(rv, ::Type{T}) where {T}
     end
 end
 
-@testset "$(parentmodule(var"@taylorize")).@taylorize" begin
+@testset "$(parentmodule(var"@taylorize")).$(nameof(var"@taylorize"))" begin
 
     # Constants for the integrations
     local TI = TaylorIntegration

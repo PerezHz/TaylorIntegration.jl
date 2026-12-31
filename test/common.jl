@@ -92,8 +92,8 @@ import Logging: Warn
     end
 
     @testset "Taylor coefficients computed with TaylorizeIR" begin
-        TaylorIntegration.TaylorizeIR.@taylorize growth(u, p, t) = u
-        TaylorIntegration.TaylorizeIR.@taylorize function growth!(du, u, p, t)
+        @taylorize growth(u, p, t) = u
+        @taylorize function growth!(du, u, p, t)
             du .= u
             return nothing
         end
@@ -942,6 +942,7 @@ import Logging: Warn
             abstol, reltol = 0.0, dtmin = 0.0, dtmax = Inf)
         @test SciMLBase.unwrapped_f(integ.f.f) !== integ.f.f   # the RHS really was wrapped
         @test integ.cache.parse_eqs isa Val{true}              # the parsed jetcoeffs! was found
+        @test integ.cache.rv isa TI.TaylorizeIR.Jet
         SciMLBase.solve!(integ)
         sol1 = taylorinteg(harmosc!, q0, tspan[1], tspan[2], order, abstol)
         @test norm(integ.sol.u[end] - sol1.x[end, :], Inf) < 1e-12

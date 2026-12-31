@@ -6,6 +6,7 @@ import TaylorIntegration: TaylorizeIR
 
 # Expand the same equations with each of the two macros.
 module Parsed
+import TaylorIntegration: @taylorize_legacy as @taylorize
 include("../problems.jl")
 include("pendula.jl")
 include("dynamics.jl")
@@ -14,7 +15,6 @@ include("delays.jl")
 end
 
 module Derived
-import ..TaylorizeIR: @taylorize
 include("../problems.jl")
 include("pendula.jl")
 include("dynamics.jl")
