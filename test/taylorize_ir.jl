@@ -35,6 +35,7 @@ function check_coefficients(
     return cache
 end
 
+"""Riccati equation."""
 @taylorize riccati(x::Taylor1{T}, p::T, t::Taylor1{T}) where {T} = p - x^2
 @taylorize scalar(x, f, t) = f(x)
 @taylorize decay(x, p, t; rate = 2) = -rate * x
@@ -47,6 +48,7 @@ function pendulum!(dx, x, n, i)
     return nothing
 end
 
+"""Equations of motion of independent pendula."""
 @taylorize function pendula!(dx, x, n, t; indices = 1:n)
     for i in indices
         pendulum!(dx, x, n, i)
@@ -64,6 +66,8 @@ end
 end
 
 @testset "Scalar equations and systems of ODEs" begin
+    @test occursin("Riccati equation", string(@doc riccati))
+    @test occursin("independent pendula", string(@doc pendula!))
     check_coefficients(decay, 0.25, nothing, 12)
     for T in (Float32, Float64)
         x0 = T[0.6, 1.2, 0.1, -0.5]
@@ -99,6 +103,39 @@ end
         @test sol.tevents ≈ ref.tevents
         @test sol.xevents ≈ ref.xevents
     end
+end
+
+@taylorize function scaled!(dx, x, p, t)
+    dx[1] = x[1] + p * x[1] / p
+    return nothing
+end
+
+@testset "Mixed precision" begin
+    # The product has Float64 coefficients. Converting it to Float32
+    # before dividing by p gives x' = x instead of x' = 2x.
+    x0 = Float32[1]
+    p = 1e-50
+    output = TI.NonDenseOutput()
+    cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
+        output, 0f0, x0, 100, 12, scaled!, p)
+    @test cache.parse_eqs === Val(false)
+    sol = taylorinteg!(output, scaled!, x0, 0f0, 1f0, 1f-6, cache, p)
+    @test last(sol.t) == 1f0
+    @test last(sol.x) ≈ exp(2f0)
+
+    _, x, dx = TI.init_expansions(0f0, x0, 12)
+    j = check_coefficients(scaled!, x0, 2f0, 12)
+    for op in (+, -, *, /)
+        @test_throws ArgumentError j(0, 0, op, x[1], p)
+        @test_throws ArgumentError j(0, 0, op, p, x[1]; dest = dx[1])
+    end
+    for r in (3, 3.0)
+        @test_throws ArgumentError j(0, 0, ^, x[1], r)
+    end
+    for r in (0, 1, 2, 3f0)
+        @test first(j(0, 0, ^, x[1], r)) isa Taylor1{Float32}
+    end
+    @test first(j(0, 0, sqrt, x[1])) isa Taylor1{Float32}
 end
 
 @taylorize polynomial(x, p, t) = x * evalpoly(t, p)
@@ -628,7 +665,33 @@ end
     end
 end
 
+@taylorize function threaded_expansions!(dx, x, threaded, t)
+    a = similar(x)
+    if threaded
+        Threads.@threads for i in eachindex(x)
+            a[i] = Taylor1(1.0, order(t))
+        end
+    else
+        for i in eachindex(x)
+            a[i] = Taylor1(1.0, order(t))
+        end
+    end
+    dx .= x .* evaluate(a, t)
+    return nothing
+end
+
 @testset "Threaded loops at order zero" begin
+    # The coefficients needed by evaluate are known after the loop,
+    # including when the first threaded call follows a serial one.
+    q0 = [0.25, 0.5]
+    for threaded in (false, true)
+        cache = @test_logs TI.init_cache(Val(false), 0.0, q0, 10, 8,
+            threaded_expansions!, threaded)
+        @test cache.parse_eqs === Val(true)
+        sol = taylorinteg!(Val(false), threaded_expansions!, q0, 0.0, 0.1, 1e-14, cache, true)
+        @test sol.x[end, :] ≈ exp(0.1) .* q0
+    end
+
     check_coefficients(empty_threaded_loop!, [0.5], 0, 4; threaded = true)
     degree = 8
     x0 = [0.1, 0.2, 0.3]
@@ -709,6 +772,38 @@ end
     fetch(caller)
     @test tasks[1, 1, 1] === caller
     check_coefficients(threaded_tasks!, x0, serial, degree; rv)
+end
+
+@static if isdefined(Base, :ScopedValues)
+    using Base.ScopedValues: ScopedValue, with
+    const rate = ScopedValue(0.5)
+
+    @taylorize function scoped_rate!(dx, x, p, t)
+        Threads.@threads for i in eachindex(x)
+            dx[i] = rate[] * x[i]
+        end
+        with(rate => 2.0) do
+            Threads.@threads for i in eachindex(x)
+                dx[i] += rate[] * x[i]
+            end
+        end
+        return nothing
+    end
+
+    @testset "Scoped values in successive threaded loops" begin
+        q = [0.25, 0.5]
+        output = TI.NonDenseOutput()
+        cache = @test_logs TI.init_cache(output, 0.0, q, 10, 8, scoped_rate!, nothing)
+        @test cache.parse_eqs === Val(true)
+        for pool in (:default, :interactive)
+            Threads.threadpoolsize(pool) == 0 && continue
+            task = Threads.@spawn pool taylorinteg!(
+                output, scoped_rate!, q, 0.0, 0.1, 1e-14, cache, nothing)
+            sol = fetch(task)
+            @test sol.x[end, :] ≈ exp(0.25) .* q
+            @test isnothing(cache.rv.worker_scope)
+        end
+    end
 end
 
 @testset "Threaded loops" begin

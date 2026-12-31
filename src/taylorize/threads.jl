@@ -143,6 +143,7 @@ function with_workers(f::F, j) where {F}
         return f()
     finally
         j.in_step = false
+        j.worker_scope = nothing
         workers = j.workers
         if !isnothing(workers)
             for worker in workers
@@ -202,23 +203,48 @@ function (j::Jet)(k, n::Int, run::typeof(Threads.threading_run), body::F, static
     end
     if static || !j.in_step
         skip || run(group, static)
-        return nothing, n
+    else
+        # Visit both temporary arrays even when skipping the loop.
+        loop = workspace!(j, k, (0,), typeof(group))
+        skip || run_loop(j, group, loop, nt)
     end
-    # Visit both temporary arrays also when skipping the loop so that
-    # subsequent calls use the same arrays at every order.
-    loop = workspace!(j, k, (0,), typeof(group))
-    skip && return nothing, n
+    # A delayed evaluation after the loop may need expansions constructed
+    # inside it. Collect them only after all the groups have finished.
+    if iszero(k)
+        for (local_jet, _) in tasks
+            append!(j.complete, local_jet.complete)
+            j.shifts === j.complete || append!(j.shifts, local_jet.shifts)
+        end
+    end
+    return nothing, n
+end
+
+"""
+    run_loop(j, group, loop, nt)
+
+Run the `nt` groups of iterations using the tasks of the current step.
+"""
+@inline function run_loop(j::Jet, group::F, loop, nt) where {F}
+    # Inlining this part of the threaded loop reduces compilation time
+    # for large systems of equations.
     workers = j.workers
     if isnothing(workers)
         workers = j.workers = [Worker() for _ in 1:nt]
     end
+    # Tasks inherit scoped values when they are created. Let Julia start
+    # new tasks if a subsequent loop runs in a different scope.
+    scope = @static isdefined(Core, :current_scope) ? Core.current_scope() : nothing
     if isnothing(workers[end].task)
+        j.worker_scope = scope
         # On the default thread pool the calling task runs group 1.
         first = Threads.threadpool() === :default ? 2 : 1
         for i in first:nt
             worker = workers[i]
             worker.task = Threads.@spawn :default run_loop(worker, i)
         end
+    elseif scope !== j.worker_scope
+        Threads.threading_run(group, false)
+        return nothing
     end
     # The loop can capture different values at each order. Store it once
     # in a vector of its own type, avoiding a copy for each worker. Empty
@@ -242,7 +268,7 @@ function (j::Jet)(k, n::Int, run::typeof(Threads.threading_run), body::F, static
         task = worker.task
         !isnothing(task) && istaskfailed(task) && throw(TaskFailedException(task))
     end
-    return nothing, n
+    return nothing
 end
 
 # The greedy scheduler distributes iterations through a channel. An iteration

@@ -130,11 +130,17 @@ for op in (:+, :-, :*, :/)
             throw(DomainError(b, "Division requires a nonzero constant term"))
         end
         ca, cb = is_coefficient(j, a), is_coefficient(j, b)
+        U = a isa Union{Taylor1{T},T,Complex} || b isa Union{Taylor1{T},T,Complex} ? T : S
+        # A temporary expansion must preserve the precision of the result.
+        # For example, p*x can have Float64 coefficients even when x has
+        # Float32 coefficients. Converting before dividing by p may lose them.
+        A = a isa Taylor1 && !ca ? TS.numtype(a) : typeof(a)
+        B = b isa Taylor1 && !cb ? TS.numtype(b) : typeof(b)
+        promote_type(A, B) === U || throw(ArgumentError("Incompatible coefficient type"))
         # A function of polynomial parameters is independent of time.
         if T <: Taylor1 && (ca || a isa TS.NumberNotSeries) && (cb || b isa TS.NumberNotSeries)
             return polynomial!(j, k, n, $rule, a, b)
         end
-        U = a isa Union{Taylor1{T},T,Complex} || b isa Union{Taylor1{T},T,Complex} ? T : S
         if U === T
             # Division requires the same type of coefficients in both expansions.
             convert_time = T !== S && $op === (/)
@@ -381,6 +387,26 @@ uses a shorter recursion relation and requires no auxiliary expansion.
 @inline function (j::Jet)(
     k, n::Int, ::typeof(^), a::Taylor1{T}, r::Real; dest = nothing,
 ) where {T}
+    # TaylorSeries computes integer powers other than 0, 1 and 2 of a
+    # floating-point expansion with the exponent float(r).
+    if !(r isa Integer && 0 <= r <= 2)
+        R = r isa Union{Integer,Rational} ? float(typeof(r)) : typeof(r)
+        promote_type(T, R) === T || throw(ArgumentError("Incompatible coefficient type"))
+    end
+    return power!(j, k, n, a, r, dest)
+end
+
+@inline (j::Jet)(k, n::Int, ::typeof(sqrt), a::Taylor1) =
+    power!(j, k, n, a, 0.5, nothing)
+
+"""
+    power!(j, k, n, a, r, dest)
+
+Compute the coefficient of order `k` of `a^r` in `dest` or in a temporary
+Taylor expansion. The square root uses the same recursion with `r = 0.5`
+without promoting the coefficients.
+"""
+@inline function power!(j, k, n, a::Taylor1{T}, r, dest) where {T}
     if !(isinteger(r) && r >= 0) && iszero(TS.constant_term(a[0]))
         throw(DomainError(a[0], "Power requires a nonzero constant term"))
     end
@@ -438,8 +464,6 @@ uses a shorter recursion relation and requires no auxiliary expansion.
     end
     return c, n+1
 end
-
-@inline (j::Jet)(k, n::Int, ::typeof(sqrt), a::Taylor1) = j(k, n, ^, a, 0.5)
 
 # Only the constant term is available at every order of the recursion.
 @inline (j::Jet)(k, n::Int, ::typeof(TS.constant_term), a::Taylor1) = (a[0], n)

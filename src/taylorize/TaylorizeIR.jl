@@ -79,6 +79,8 @@ mutable struct Jet{T,S,N} <: TI.AbstractRetAlloc{Taylor1{T}}
     time::Taylor1{S}
     const parent::Union{Nothing,Jet{T,S,N}}
     workers::Union{Nothing,Vector{Worker}}
+    # The scope inherited by the tasks is only compared for identity.
+    worker_scope::Any
     in_step::Bool
 end
 
@@ -89,7 +91,7 @@ function Jet(t::Taylor1{S}, rhs::Array{Taylor1{T}}, x::Taylor1{T} = t, parent = 
     shifts = T === S ? complete : Pair{Taylor1{S},Bool}[]
     return Jet(
         order(t), tmp, times, 0, zero(x), rhs, Array[], Int[], 0, Base.IdSet{Array}(),
-        Array[], complete, shifts, t, parent, nothing, false,
+        Array[], complete, shifts, t, parent, nothing, nothing, false,
     )
 end
 
@@ -352,7 +354,7 @@ macro taylorize(ex)
         dim, dims = :N, (:N,)
     end
     return quote
-        $(esc(ex))
+        Base.@__doc__ $(esc(ex))
         function TI._allocate_jetcoeffs!(::Val{$f}, t::Taylor1{S}, $(args...),
                 params) where {S<:Union{Real,Taylor1},T<:Number,$(dims...)}
             time = TI.timejet(t, x)

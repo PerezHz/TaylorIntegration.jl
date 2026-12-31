@@ -374,6 +374,10 @@ Some considerations when using this version of the macro follow.
   polynomials. This order can differ from the order of the integration.
   For `TaylorN` polynomials use the same variables as well. The macro
   also works with real coefficients such as `Taylor1S` from NEOs.jl.
+- The product of a `Float64` parameter and a `Taylor1{Float32}` is a
+  `Taylor1{Float64}`. If the temporary expansions cannot store the result
+  at this precision, `taylorinteg` issues a warning during initialization
+  and uses the default method of `jetcoeffs!`.
 - With `Taylor1` initial conditions, each coefficient of the time `t` is
   a constant polynomial in the initial perturbation, as in the default method
   of [`TaylorIntegration.jetcoeffs!`](@ref). Use `t::Taylor1` or omit the
@@ -400,8 +404,9 @@ Some considerations when using this version of the macro follow.
   its own temporary Taylor expansions at successive orders.
 - In a call to `jetcoeffs!`, the first loop with the default or `:dynamic`
   schedule starts the tasks. Subsequent loops and Taylor orders reuse
-  them. Julia schedules `:static` loops and loops within another threaded
-  loop separately. For short loops, waiting for the tasks may take longer
+  them. Julia schedules `:static` loops, loops within another threaded
+  loop and loops with different [scoped values](https://docs.julialang.org/en/v1/base/scopedvalues/)
+  separately. For short loops, waiting for the tasks may take longer
   than the computation. With `:greedy` the groups may change from one
   order to the next, so the integrator uses the default method of
   `jetcoeffs!`.
