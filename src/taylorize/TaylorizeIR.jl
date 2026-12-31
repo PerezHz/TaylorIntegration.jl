@@ -178,6 +178,19 @@ include("threads.jl")
 include("transform.jl")
 
 """
+    evaluate_order!(j, k, n, f!, x, params, t)
+
+Evaluate the equations of motion at order `k`, starting with `n` temporary
+Taylor expansions already in use.
+"""
+# Pass both k and n as arguments so that Julia need not infer the equations
+# again for their initial values. Inlining still allows Julia to combine
+# successive increments of n and omit calls to grow! at higher orders.
+Base.@constprop :none @inline function evaluate_order!(j, k, n, f::F, x, params::P, t) where {F,P}
+    return @inline j(k, n, f, j.rhs, x, params, t)
+end
+
+"""
     initial_order!(j, f!, x, params, t)
 
 Evaluate the equations of motion at order zero. Use the same compiled
@@ -185,7 +198,7 @@ method when allocating the auxiliary variables and at the beginning of
 each integration step.
 """
 @noinline function initial_order!(j, f::F, x, params::P, t) where {F,P}
-    return @inline j(0, 0, f, j.rhs, x, params, t)
+    return evaluate_order!(j, 0, 0, f, x, params, t)
 end
 
 """
@@ -271,12 +284,10 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
     count = (0, 0, 0)
     for k in 0:j.degree-1
         j.used = j.ntime = 0
-        # For k > 0 Julia can omit the calls to grow! for additional
-        # temporary Taylor expansions when inlining the equations.
         _, n = if iszero(k)
             initial_order!(j, f, x, params, t)
         else
-            @inline j(k, 0, f, rhs, x, params, t)
+            evaluate_order!(j, k, 0, f, x, params, t)
         end
         count = check_count(k, (n, j.used, j.ntime), count)
         @inbounds for i in indices
