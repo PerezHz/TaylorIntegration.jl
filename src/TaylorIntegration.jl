@@ -67,5 +67,6 @@ end
 end
 
 include("taylorize/TaylorizeIR.jl")
+using .TaylorizeIR: @taylorize
 
 end #module
