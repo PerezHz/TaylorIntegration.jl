@@ -874,6 +874,28 @@ end
 end
 
 @taylorize constant_rate(x, p, t) = p
+@taylorize function constant_rate!(dx, x, p, t)
+    dx[1] = p
+    return nothing
+end
+
+@testset "Auxiliary variables for the default method" begin
+    # The auxiliary variables can be allocated at order zero, but the
+    # order of the derivative differs from the order of the integration.
+    p = Taylor1(2.0, 10)
+    for (f, x0) in ((constant_rate, 1.0), (constant_rate!, [1.0]))
+        args = TI.init_expansions(0.0, x0, 8)
+        rv = TI._allocate_jetcoeffs!(Val(f), args..., p)
+        @test_throws DimensionMismatch TI.jetcoeffs!(Val(f), args..., p, rv)
+        cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
+            Val(false), 0.0, x0, 100, 8, f, p)
+        @test cache.parse_eqs === Val(false)
+        @test cache.rv isa TI.RetAlloc
+        sol = taylorinteg!(Val(false), f, x0, 0.0, 0.5, 1e-12, cache, p)
+        @test last(sol.x) ≈ 2.0
+    end
+end
+
 @taylorize mixed(x, p, t) = (x + t) / (t + p)
 
 @testset "Complex coefficients" begin

@@ -215,22 +215,19 @@ function _determine_parsing!(parse_eqs::Bool, f, t, x, params)
         _has_parsed_method(jetcoeffs!, f) &&
         _has_parsed_method(_allocate_jetcoeffs!, f)
 
-    # tmpTaylor, arrTaylor = _allocate_jetcoeffs!(t, x, params)
-    rv = _allocate_jetcoeffs!(t, x, params)
-
     if parse_eqs
         try
             rv = _allocate_jetcoeffs!(Val(f), t, x, params)
             jetcoeffs!(Val(f), t, x, params, rv)
+            return true, rv
         catch
             @warn("""Unable to use the parsed method of `jetcoeffs!` for `$f`,
             despite of having `parse_eqs=true`, due to some internal error.
             Using `parse_eqs = false`.""")
-            parse_eqs = false
         end
     end
 
-    return parse_eqs, rv
+    return false, _allocate_jetcoeffs!(t, x, params)
 end
 function _determine_parsing!(parse_eqs::Bool, f, t, x, dx, params)
 
@@ -239,19 +236,17 @@ function _determine_parsing!(parse_eqs::Bool, f, t, x, dx, params)
         _has_parsed_method(jetcoeffs!, f) &&
         _has_parsed_method(_allocate_jetcoeffs!, f)
 
-    rv = _allocate_jetcoeffs!(t, x, dx, params)
-
     if parse_eqs
         try
             rv = _allocate_jetcoeffs!(Val(f), t, x, dx, params)
             jetcoeffs!(Val(f), t, x, dx, params, rv)
+            return true, rv
         catch
             @warn("""Unable to use the parsed method of `jetcoeffs!` for `$f`,
             despite of having `parse_eqs=true`, due to some internal error.
             Using `parse_eqs = false`.""")
-            parse_eqs = false
         end
     end
 
-    return parse_eqs, rv
+    return false, _allocate_jetcoeffs!(t, x, dx, params)
 end
