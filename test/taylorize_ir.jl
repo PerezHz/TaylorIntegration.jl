@@ -980,6 +980,58 @@ end
     end
 end
 
+@taylorize function combinations!(dx, x, indices, t)
+    for i in indices
+        dx[i] = x[1] + x[i]
+        dx[3-i] = -x[i]
+    end
+    return nothing
+end
+
+@taylorize function differences!(dx, x, i, t)
+    for j in eachindex(x)
+        dx[j] = x[3-j] - x[j]
+    end
+    dx[i] = x[1]
+    return nothing
+end
+
+struct CopyIndex end
+Base.getindex(x::Vector{<:Taylor1}, ::CopyIndex) = deepcopy(x[1])
+Base.setindex!(x::Vector{<:Taylor1}, v::Taylor1, ::CopyIndex) = setindex!(x, v, 1)
+
+@taylorize function indexed_derivative!(dx, x, idx, t)
+    for i in eachindex(x)
+        dx[i] = -x[idx]
+    end
+    dx[idx] = x[1] - x[2]
+    return nothing
+end
+
+@testset "Sums and differences of dependent variables" begin
+    u = Taylor1(4)
+    x0 = [0.25 + u, 0.5 - u]
+    rv = check_coefficients(combinations!, x0, [1, 2], 8; t0 = 0.0)
+    @test isempty(rv.tmp)
+    check_coefficients(combinations!, x0, [2, 1], 8; t0 = 0.0, rv = rv)
+    check_coefficients(combinations!, x0, [1, 1], 8; t0 = 0.0, rv = rv)
+
+    # The last assignment replaces one of the two differences.
+    rv = check_coefficients(differences!, x0, 1, 8; t0 = 0.0)
+    @test isempty(rv.tmp)
+    check_coefficients(differences!, x0, 2, 8; t0 = 0.0, rv = rv)
+
+    # A special method of setindex! may replace a saved difference.
+    check_coefficients(differences!, x0, CopyIndex(), 8; t0 = 0.0)
+
+    # The copy returned by getindex at order zero has no higher coefficients.
+    t, x, dx = TI.init_expansions(0.0, x0, 8)
+    rv = TI._allocate_jetcoeffs!(Val(indexed_derivative!), t, x, dx, CopyIndex())
+    TI.jetcoeffs!(Val(indexed_derivative!), t, x, dx, CopyIndex(), rv)
+    @test all(x[1][k+1] == (x[1][k] - x[2][k]) / (k+1) for k in 0:7)
+    @test all(x[2][k+1] == -x[1][k] / (k+1) for k in 0:7)
+end
+
 @taylorize function reversed_loop!(dx, x, indices, t)
     n = length(x)
     for i in indices

@@ -184,7 +184,8 @@ include("threads.jl")
 Evaluate the equations of motion at order `k`, starting with `n` temporary
 Taylor expansions already in use. Return the derivatives and the updated
 value of `n`. For a system with fixed indices the derivatives can be
-returned as a tuple.
+returned as a tuple. In a loop the result may contain the operands
+of sums and differences. Other derivatives are then available in `j.rhs`.
 """
 # Pass both k and n as arguments so that Julia need not infer the equations
 # again for their initial values. Inlining still allows Julia to combine
@@ -212,9 +213,15 @@ Evaluate the equations of motion at order zero. Use the same compiled
 method when allocating the auxiliary variables and at the beginning of
 each integration step.
 """
-@noinline function initial_order!(j, f::F, x, params::P, t) where {F,P}
+@noinline function initial_order!(j::Jet{T}, f::F, x, params::P, t) where {T,F,P}
     rhs, n = evaluate_order!(j, 0, 0, f, x, params, t)
     rhs isa Tuple && checkbounds(j.rhs, length(rhs))
+    if rhs isa Vector{Derivative{T}}
+        # A later assignment can replace a saved operation, even in a slice.
+        for i in eachindex(rhs, j.rhs)
+            j.rhs[i] === j.aux || (rhs[i] = Derivative(j))
+        end
+    end
     return rhs, n
 end
 
@@ -292,8 +299,8 @@ function coefficients!(f::F, t, x, params::P, j) where {F,P}
     return nothing
 end
 
-function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
-    local rhs
+function coefficients!(f::F, t, x, dx, params::P, j::Jet{T}) where {F,P,T}
+    local rhs, buf
     reset!(j, t)
     init_rhs!(j, x, dx)
     indices = eachindex(x, dx, j.rhs)
@@ -301,11 +308,13 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
     count = (0, 0, 0)
     for k in 0:j.degree-1
         j.used = j.ntime = 0
-        rhs, n = if iszero(k)
+        result, n = if iszero(k)
             initial_order!(j, f, x, params, t)
         else
             evaluate_order!(j, k, 0, f, x, params, t)
         end
+        buf = result isa Vector{Derivative{T}} ? result : nothing
+        rhs = isnothing(buf) ? result : j.rhs
         count = check_count(k, (n, j.used, j.ntime), count)
         if rhs isa Tuple
             # Use any unassigned derivatives before updating dx. Two
@@ -315,6 +324,10 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
             end
         end
         @inbounds for i in (rhs isa Tuple ? eachindex(rhs) : indices)
+            if !isnothing(buf) && buf[i].op !== identity
+                coefficient!(x[i][k+1].coeffs, j, buf[i], k, k+1)
+                continue
+            end
             check_order(j, rhs[i], k)
             if rhs isa Tuple
                 TI.solcoeff!(x[i], rhs[i], k + 1, dx[i])
@@ -328,7 +341,11 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
     for i in indices
         # Taylor polynomials have their own coefficient arrays.
         # Keep these independent of the state and temporary expansions.
-        if rhs[i][0] isa Taylor1 && TS.numtype(j.aux[0]) <: TS.NumberNotSeries
+        if !isnothing(buf) && buf[i].op !== identity
+            for k in 0:j.degree-1
+                coefficient!(dx[i][k].coeffs, j, buf[i], k)
+            end
+        elseif rhs[i][0] isa Taylor1 && TS.numtype(j.aux[0]) <: TS.NumberNotSeries
             # For Taylor1 coefficients we can copy the numerical entries directly.
             a, b = dx[i].coeffs, rhs[i].coeffs
             @inbounds for k in 1:j.degree
