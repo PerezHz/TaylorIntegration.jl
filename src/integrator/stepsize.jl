@@ -106,7 +106,7 @@ Returns `(epsilon/aux1)^(1/k)`.
 """
 @inline function _stepsize(aux1::U, epsilon::T, k::Int) where {T<:Real,U<:Number}
     aux = epsilon / aux1
-    kinv = 1 / k
+    kinv = one(aux) / k
     return aux^kinv
 end
 

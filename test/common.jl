@@ -91,6 +91,23 @@ import Logging: Warn
         end
     end
 
+    @testset "Taylor coefficients computed with TaylorizeIR" begin
+        TaylorIntegration.TaylorizeIR.@taylorize growth(u, p, t) = u
+        TaylorIntegration.TaylorizeIR.@taylorize function growth!(du, u, p, t)
+            du .= u
+            return nothing
+        end
+        for (rhs, u0) in ((growth, 0.5), (growth!, [0.5, 1.0]))
+            prob = ODEProblem(rhs, u0, (0.0, 1.0))
+            integ = SciMLBase.init(prob, TaylorMethod(20);
+                abstol = 1e-15, reltol = 0.0, dtmin = 0.0, dtmax = Inf)
+            @test integ.cache.parse_eqs === Val(true)
+            @test integ.cache.rv isa TI.TaylorizeIR.Jet
+            SciMLBase.solve!(integ)
+            @test integ.sol.u[end] ≈ u0 .* exp(1)
+        end
+    end
+
     @testset "Test integration of ODE with abstract arrays in common interface" begin
         u0 = rand(4, 2)
         tspan = (0.0, 1.0)

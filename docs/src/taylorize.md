@@ -4,6 +4,9 @@ Here, we describe the use of the macro [`@taylorize`](@ref), which
 parses the functions containing the ODEs to be integrated, allowing
 [`taylorinteg`](@ref) and [`lyap_taylorinteg`](@ref) to be sped up.
 
+For equations of motion that call other functions, see also
+[Calling other functions from the equations of motion](@ref taylorize_ir).
+
 !!! warning
     The macro [`@taylorize`](@ref) is still in an experimental state;
     be cautious of the resulting integration, which has to be tested
@@ -268,3 +271,198 @@ cases and highlights examples where the macro does not work, and how to solve th
 read the information that is in the comments.
 
 Please report any problems you may encounter.
+
+## [Calling other functions from the equations of motion](@id taylorize_ir)
+
+Suppose we want to integrate several independent pendula and have already
+written a function for the acceleration of each pendulum. Can we use this
+function in the equations of motion and still compute the Taylor
+coefficients one order at a time?
+
+Julia represents the body of a function as a sequence of operations,
+including calls to other functions. This is called an *intermediate
+representation* (IR). The experimental macro
+`TaylorIntegration.TaylorizeIR.@taylorize` uses this representation to
+obtain the recursion relations for the equations of motion. We can
+import this version of the macro explicitly in a new Julia session.
+
+```@example taylorize_ir
+using TaylorIntegration
+using TaylorIntegration.TaylorizeIR: @taylorize
+
+acceleration(q) = -sin(q)
+
+@taylorize function pendula!(dx, x, n, t)
+    for i in 1:n
+        dx[i] = x[n+i]
+        dx[n+i] = acceleration(x[i])
+    end
+    return nothing
+end
+
+n = 2
+x0 = [1.3, 0.7, 0.0, 0.0]
+sol = taylorinteg(pendula!, x0, 0.0, 10.0, 25, 1e-18, n)
+sol.x[end, :]
+```
+
+Here the first `n` entries of `x` are the angles and the remaining entries
+are the angular velocities. Only `pendula!` needs the macro. As before,
+the macro defines the original function and the corresponding methods of
+`TaylorIntegration.jetcoeffs!` and `TaylorIntegration._allocate_jetcoeffs!`.
+The same procedure applies to a single ODE of the form `f(x, params, t)`.
+
+Once the types of the arguments are known, the package IRTools.jl gives
+access to the operations in `pendula!` and `acceleration`. For example,
+at order `k`, the call to `sin` computes the coefficients of order `k`
+of the sine and cosine of `x[i]` using the coefficients of lower orders.
+The coefficients of the cosine are needed in the recursion for the sine.
+Each iteration of the loop has its own temporary Taylor expansions. The
+method of `_allocate_jetcoeffs!` allocates these expansions by evaluating
+the equations at order zero. Successive orders reuse them. In some cases
+two operations can also share a temporary expansion. For example, in
+`a*b + c` the sum can be stored in the expansion of the product, since
+the computation of the next coefficient of `a*b` only requires `a` and `b`.
+
+We can check which method of `jetcoeffs!` is used by inspecting the cache.
+The field `parse_eqs` indicates whether the equations were parsed, and
+`rv` contains the auxiliary variables for the corresponding method.
+
+```@example taylorize_ir
+cache = TaylorIntegration.init_cache(Val(false), 0.0, x0, 500, 25, pendula!, n)
+@assert cache.parse_eqs === Val(true)
+@assert cache.rv isa TaylorIntegration.TaylorizeIR.Jet
+```
+
+We can then check the solution by integrating the same equations with
+the default method of `jetcoeffs!`.
+
+```@example taylorize_ir
+ref = taylorinteg(pendula!, x0, 0.0, 10.0, 25, 1e-18, n; parse_eqs = false)
+@assert sol.t ≈ ref.t
+@assert sol.x ≈ ref.x
+maximum(abs.(sol.x .- ref.x))
+```
+
+We can use the same equations for jet transport. For a single pendulum,
+let `u` and `v` denote variations of the initial angle and angular velocity,
+respectively. The following integration gives the Taylor expansion of the
+solution in these two variables up to order two.
+
+```@example taylorize_ir
+u, v = variables(JetSpace(order = 2, variables = [:u, :v]))
+q0 = [1.3 + u, v]
+cache = TaylorIntegration.init_cache(Val(false), 0.0, q0, 500, 25, pendula!, 1)
+@assert cache.parse_eqs === Val(true)
+@assert cache.rv isa TaylorIntegration.TaylorizeIR.Jet
+jet = taylorinteg(pendula!, q0, 0.0, 10.0, 25, 1e-18, 1)
+@assert constant_term.(jet.x[end, :]) ≈ sol.x[end, [1, 3]]
+jet.x[end, 1]
+```
+
+Here the Taylor expansion of the time has coefficients of type `Float64`.
+The coefficients of the dependent variables are of type `TaylorN{Float64}`.
+The temporary expansions used to compute the solution have the same
+variables and order in `u` and `v` as the initial conditions.
+
+Some considerations when using this version of the macro follow.
+
+- The time is real and the dependent variables can be real or complex.
+  For jet transport in one variable we can use `Taylor1` polynomials
+  as initial conditions. The Taylor expansions in time then have
+  coefficients of type `Taylor1`. Use the same order for all the initial
+  polynomials. This order can differ from the order of the integration.
+  For `TaylorN` polynomials use the same variables as well. The macro
+  also works with real coefficients such as `Taylor1S` from NEOs.jl.
+- The product of a `Float64` parameter and a `Taylor1{Float32}` is a
+  `Taylor1{Float64}`. If the temporary expansions cannot store the result
+  at this precision, `taylorinteg` issues a warning during initialization
+  and uses the default method of `jetcoeffs!`.
+- With `Taylor1` initial conditions, each coefficient of the time `t` is
+  a constant polynomial in the initial perturbation, as in the default method
+  of [`TaylorIntegration.jetcoeffs!`](@ref). Use `t::Taylor1` or omit the
+  type declaration for `t` in the equations of motion. In `sin(t) * x[1]` the
+  coefficients of `sin(t)` are computed at successive orders in time.
+  For a polynomial parameter `p` in `sin(p) * x[1]`, all the coefficients
+  of `sin(p)` are computed at order zero.
+- At each step the equations must perform the same operations on the same
+  variables at every order. A condition may depend on a parameter or on
+  `constant_term(x[i])`. The number of iterations of a loop may change
+  from one integration step to the next.
+- For systems of ODEs, assign all the entries of `dx` and leave `x` and the
+  parameters unchanged. Temporary arrays, dotted operations such as
+  `sin.(x)`, and sums and products over arrays are supported. Do not retain
+  references to temporary arrays between evaluations.
+- We can also use `@simd` and `@inbounds` in the equations of motion.
+  The operations on the Taylor coefficients need not be vectorized
+  and some bounds checks may remain in the method of `jetcoeffs!`.
+- In the example of the independent pendula we can replace `for i in 1:n`
+  by `Threads.@threads for i in 1:n`. Each iteration updates a different
+  pair of derivatives. As with the exported macro, the user must check
+  that the loop is thread-safe. The default schedule, `:dynamic` and
+  `:static` are supported. In these cases each group of iterations reuses
+  its own temporary Taylor expansions at successive orders.
+- In a call to `jetcoeffs!`, the first loop with the default or `:dynamic`
+  schedule starts the tasks. Subsequent loops and Taylor orders reuse
+  them. Julia schedules `:static` loops, loops within another threaded
+  loop and loops with different [scoped values](https://docs.julialang.org/en/v1/base/scopedvalues/)
+  separately. For short loops, waiting for the tasks may take longer
+  than the computation. With `:greedy` the groups may change from one
+  order to the next, so the integrator uses the default method of
+  `jetcoeffs!`.
+- If a method of `jetcoeffs!` for a second system of ODEs is called within
+  the equations, use separate arrays of Taylor expansions and separate
+  auxiliary variables. All the coefficients of the initial conditions,
+  time and parameters of the second system must be known at order zero.
+  Its solution can then be evaluated at a shifted time. A nonzero shift
+  requires all the coefficients even to compute the new constant term.
+- The first integration includes compilation of the new methods. For
+  large systems this can take considerably longer than subsequent
+  integrations. If the method cannot be used during initialization,
+  `taylorinteg` issues a warning and uses `parse_eqs = false`. Always
+  check the result, as in the example above.
+
+### Functions evaluated at order zero
+
+In some cases a single call computes all the Taylor coefficients at
+order zero. For instance, the evaluation of an ephemeris at a shifted
+time gives the coefficients at all orders. Suppose that
+`ephemeris!(y, t)` stores the result in `y` and returns `nothing`. We
+can indicate that this function need only be called at order zero with
+
+```julia
+using TaylorIntegration.TaylorizeIR: @order_zero
+@order_zero ephemeris!
+```
+
+If the function returns `y`, use `@order_zero ephemeris! 1` instead.
+The integer gives the position of the argument returned by the
+function. At the remaining orders the call gives the same `y`.
+
+If the function returns a new Taylor expansion, a vector or a matrix
+of Taylor expansions, we can indicate the type of the result. For
+example, suppose that `rotation(t)` returns a rotation matrix at time
+`t`. With
+
+```julia
+@order_zero rotation::Matrix
+```
+
+the method of `jetcoeffs!` evaluates `rotation(t)` once at the beginning
+of each step and saves the Taylor expansions of the matrix entries.
+Use `::Taylor1` for a single expansion and `::Vector` for a vector.
+The order and the type of the coefficients must be the same as those
+of the dependent variables.
+
+This declaration applies to all positional methods of the function.
+The quantities needed for the computation must be known at order zero
+and the result must remain available throughout the step. In particular,
+we cannot use this declaration for a function which needs the successive
+coefficients of the dependent variables.
+
+The original function is called at order zero, including any threaded
+loops in its definition. If the only operation in a threaded loop is a
+call to a function such as `ephemeris!` which stores the result in one
+of its arguments, the method of `jetcoeffs!` can also omit the loop at
+the remaining orders. A loop which also computes a derivative still
+runs at each order.

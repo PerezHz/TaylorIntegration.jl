@@ -11,7 +11,62 @@ import Pkg
 using Logging
 import Logging: Warn
 
-@testset "Testing `taylorize.jl`" begin
+# The two macros define methods of jetcoeffs! for the same equations in
+# separate modules. Only the original @taylorize2 adds a method of f itself.
+const use_ir = parentmodule(var"@taylorize") === TaylorIntegration.TaylorizeIR
+if use_ir
+    using TaylorIntegration.TaylorizeIR: @taylorize as @taylorize2
+else
+    using TaylorIntegration: @taylorize2
+end
+
+# Check that the integration uses the method generated for f and compare
+# with the solution obtained without parsing the equations.
+function check_taylorize(f, x0, p = nothing; reference = f, ir = use_ir)
+    TI = TaylorIntegration
+    output = Val(false)
+    cache = @test_logs min_level = Warn TI.init_cache(output, 0.0, x0, 100, 16, f, p)
+    @test cache.parse_eqs === Val(true)
+    @test cache.rv isa (ir ? TI.TaylorizeIR.Jet : TI.RetAlloc)
+    sol = taylorinteg!(output, f, x0, 0.0, 0.1, 1e-15, cache, p)
+    ref = taylorinteg(reference, x0, 0.0, 0.1, 16, 1e-15, p; parse_eqs = false, dense = false)
+    @test last(sol.t) == 0.1
+    @test sol.t ≈ ref.t
+    if eltype(sol.x) <: Union{Taylor1,TaylorN}
+        @test sol.x == ref.x
+    else
+        @test sol.x ≈ ref.x
+    end
+end
+
+function check_taylorize2(f, x, p, t, rv)
+    if use_ir
+        @test length(methods(f)) == 1
+        @test rv isa TaylorIntegration.TaylorizeIR.Jet
+    else
+        @test length(methods(f)) == 2
+        if x isa Number
+            @test f(x, p, t) == f(x, p, t, rv)
+        else
+            dx, dxn = zero.(x), zero.(x)
+            f(dx, x, p, t)
+            f(dxn, x, p, t, rv)
+            @test dx == dxn
+        end
+    end
+end
+
+function check_allocations(rv, ::Type{T}) where {T}
+    if use_ir
+        @test rv isa TaylorIntegration.TaylorizeIR.Jet{T,Float64}
+        @test typeof(rv.tmp) == Vector{Taylor1{T}}
+    else
+        @test typeof(rv.v0) == Vector{Taylor1{T}}
+        @test typeof(rv.v1) == Vector{Vector{Taylor1{T}}}
+    end
+end
+
+@testset "$(parentmodule(var"@taylorize")).@taylorize" begin
 
     # Constants for the integrations
     local TI = TaylorIntegration
@@ -20,9 +75,13 @@ import Logging: Warn
     local t0 = 0.0
     local tf = 1000.0
 
-    unable_to_parse(f) = """Unable to use the parsed method of `jetcoeffs!` for `$f`,
-    despite of having `parse_eqs=true`, due to some internal error.
-    Using `parse_eqs = false`."""
+    function parsing_warnings(f)
+        use_ir && return ()
+        msg = """Unable to use the parsed method of `jetcoeffs!` for `$f`,
+        despite of having `parse_eqs=true`, due to some internal error.
+        Using `parse_eqs = false`."""
+        return ((Warn, msg),)
+    end
 
     max_iters_reached() = "Maximum number of integration steps reached; exiting.\n"
 
@@ -37,6 +96,7 @@ import Logging: Warn
             for (rhs, q0) in ((modulated, x0), (modulated!, [x0]))
                 cache = TI.init_cache(Val(false), 0.0, q0, 100, 16, rhs)
                 @test cache.parse_eqs === Val(true)
+                @test cache.rv isa (use_ir ? TI.TaylorizeIR.Jet : TI.RetAlloc)
                 sol = taylorinteg!(Val(false), rhs, q0, 0.0, 1.0, 1e-14, cache, nothing)
                 @test last(sol.x) ≈ exp(1 - cos(1.0)) * x0
             end
@@ -53,6 +113,7 @@ import Logging: Warn
         for (rhs, q0, s) in ((shifted, 1 + ξ, 1), (shifted!, [1 + ξ], -1))
             cache = TI.init_cache(Val(false), 0.0, q0, 100, 16, rhs, p)
             @test cache.parse_eqs === Val(true)
+            @test cache.rv isa (use_ir ? TI.TaylorizeIR.Jet : TI.RetAlloc)
             sol = taylorinteg!(Val(false), rhs, q0, 0.0, 1.0, 1e-14, cache, p)
             @test last(sol.x) ≈ (1 + ξ) * exp(p + s * (1 - cos(1.0)))
         end
@@ -86,6 +147,14 @@ import Logging: Warn
         TI.jetcoeffs!(Val(modulated), τ, x, nothing, rv)
         h = exp(1 - cos(τ))
         @test all(k -> x[k] ≈ h[k] * x0, 0:16)
+
+        # Reuse the same auxiliary variables with either expansion of the time.
+        t, q, dq = TI.init_expansions(0.0, [x0], 16)
+        rv = TI._allocate_jetcoeffs!(Val(modulated!), τ, q, dq, nothing)
+        for time in (t, τ)
+            TI.jetcoeffs!(Val(modulated!), time, q, dq, nothing, rv)
+            @test q[1] ≈ x
+        end
     end
 
     # Scalar integration
@@ -96,6 +165,7 @@ import Logging: Warn
         @test (@isdefined xdot1)
 
         x0 = 1.0
+        check_taylorize(xdot1, x0)
         sol1 = taylorinteg(
             xdot1,
             x0,
@@ -131,10 +201,11 @@ import Logging: Warn
         prob = ODEProblem(xdot1, x0, (t0, tf), nothing)
         sol1ode = solve(prob, TaylorMethod(_order), abstol = _abstol, parse_eqs = true)
 
-        # Adds new method of `xdot1`
-        TaylorIntegration.@taylorize2 xdot1(x, p, t) = b1 - x^2
+        # Only @taylorize2 adds a method of xdot1.
+        @static if !use_ir
+            @taylorize2 xdot1(x, p, t) = b1 - x^2
+        end
         @test (@isdefined xdot1)
-        @test length(methods(xdot1)) == 2
 
         sol1p = taylorinteg(
             xdot1,
@@ -151,15 +222,13 @@ import Logging: Warn
 
         tt = Taylor1(_order)
         rv = TaylorIntegration._allocate_jetcoeffs!(Val(xdot1), tt, sol1p.p[1], nothing)
-        dv = xdot1(sol1p.p[3], nothing, tt)
-        dvn = xdot1(sol1p.p[3], nothing, tt, rv) # New method
-        @test dv == dvn
+        check_taylorize2(xdot1, sol1p.p[3], nothing, tt, rv)
 
 
         # Use `local` constants
-        TaylorIntegration.@taylorize2 xdot2(x, p, t) = (local b2 = 3; b2 - x^2)
+        @taylorize2 xdot2(x, p, t) = (local b2 = 3; b2 - x^2)
         @test (@isdefined xdot2)
-        @test length(methods(xdot2)) == 2
+        check_taylorize(xdot2, x0)
 
         sol2 = taylorinteg(
             xdot2,
@@ -191,15 +260,13 @@ import Logging: Warn
         @test iszero(norm(tv2 - tv2p, Inf))
         @test iszero(norm(xv2 - xv2p, Inf))
 
-        dv = xdot2(sol2p.p[3], nothing, tt) # Old method
         rv = TaylorIntegration._allocate_jetcoeffs!(Val(xdot2), tt, sol2p.p[1], nothing)
-        dvn = xdot2(sol2p.p[3], nothing, tt, rv) # New method
-        @test dv == dvn
+        check_taylorize2(xdot2, sol2p.p[3], nothing, tt, rv)
 
         # Passing a parameter
-        TaylorIntegration.@taylorize2 xdot3(x, p, t) = p - x^2
+        @taylorize2 xdot3(x, p, t) = p - x^2
         @test (@isdefined xdot3)
-        @test length(methods(xdot3)) == 2
+        check_taylorize(xdot3, x0, b1)
 
         sol3 = taylorinteg(
             xdot3,
@@ -233,10 +300,8 @@ import Logging: Warn
         @test iszero(norm(tv3 - tv3p, Inf))
         @test iszero(norm(xv3 - xv3p, Inf))
 
-        dv = xdot3(sol3p.p[3], b1, tt) # Old method
         rv = TI._allocate_jetcoeffs!(Val(xdot3), tt, sol3p.p[1], b1)
-        dvn = xdot3(sol3p.p[3], b1, tt, rv) # New method
-        @test dv == dvn
+        check_taylorize2(xdot3, sol3p.p[3], b1, tt, rv)
 
         # Comparing integrations
         @test length(tv1p) == length(tv2p) == length(tv3p)
@@ -305,19 +370,18 @@ import Logging: Warn
         @test_logs min_level = Logging.Warn TI.jetcoeffs!(Val(xdot2), tT, xT, b1, rv)
         @test xT ≈ exact_sol(tT, b1, x0)
 
-        # The macro returns a (parsed) jetcoeffs! function which yields a `MethodError`
-        # (TaylorSeries.identity! requires *two* Taylor series and an integer) and
-        # therefore it runs with the default jetcoeffs! method (i.e., parse_eqs=false).
-        # A warning is issued.
+        # The original macro uses TaylorSeries.identity! for the assignment
+        # to b2. This yields a MethodError for an integer and the integration
+        # runs with parse_eqs=false. TaylorizeIR can use the integer directly.
         @taylorize function xdot2_err(x, p, t)
-            b2 = 3  # This line is parsed as `identity!` and yields a MethodError;
-            # correct this by replacing it to `b2 = 3 + zero(t)`
+            b2 = 3
             return b2 - x^2
         end
 
         @test (@isdefined xdot2_err)
+        use_ir && check_taylorize(xdot2_err, x0)
         @test !isempty(methodswith(Val{xdot2_err}, TI.jetcoeffs!))
-        sol2e = (@test_logs (Warn, unable_to_parse(xdot2_err)) taylorinteg(
+        sol2e = (@test_logs parsing_warnings(xdot2_err)... taylorinteg(
             xdot2_err,
             x0,
             t0,
@@ -339,7 +403,12 @@ import Logging: Warn
             xT,
             nothing,
         ))
-        @test_throws MethodError TI.jetcoeffs!(Val(xdot2_err), tT, xT, nothing, rv)
+        if use_ir
+            @test_logs min_level = Warn TI.jetcoeffs!(Val(xdot2_err), tT, xT, nothing, rv)
+            @test xT ≈ exact_sol(tT, 3.0, x0)
+        else
+            @test_throws MethodError TI.jetcoeffs!(Val(xdot2_err), tT, xT, nothing, rv)
+        end
 
         # Output includes Taylor polynomial solution
         sol3 = (@test_logs (Warn, max_iters_reached()) taylorinteg(
@@ -366,10 +435,10 @@ import Logging: Warn
     @testset "Scalar case: xdot(x, p, t) = -10" begin
         # Return an expression
         xdot1(x, p, t) = -10 + zero(t)         # `zero(t)` is needed; cf #20
-        TaylorIntegration.@taylorize2 xdot1_parsed(x, p, t) = -10 # `zero(t)` can be avoided here !
+        @taylorize2 xdot1_parsed(x, p, t) = -10 # `zero(t)` can be avoided here !
 
         @test (@isdefined xdot1_parsed)
-        @test length(methods(xdot1_parsed)) == 2
+        check_taylorize(xdot1_parsed, 10.0; reference = xdot1)
         sol1 = taylorinteg(
             xdot1,
             10,
@@ -397,19 +466,17 @@ import Logging: Warn
         @test iszero(norm(xv1 - xv1p, Inf))
 
         tt = Taylor1(_order)
-        dv = xdot1_parsed(sol1p.p[3], nothing, tt)
         rv = TI._allocate_jetcoeffs!(Val(xdot1_parsed), tt, sol1p.p[1], nothing)
-        dvn = xdot1_parsed(sol1p.p[3], nothing, tt, rv)
-        @test dv == dvn
+        check_taylorize2(xdot1_parsed, sol1p.p[3], nothing, tt, rv)
 
         # Use `local` expression
-        TaylorIntegration.@taylorize2 function xdot2(x, p, t)
+        @taylorize2 function xdot2(x, p, t)
             local ggrav = -10 + zero(t)  # zero(t) is needed for the `parse_eqs=false` case
             tmp = ggrav  # needed to avoid an error when parsing
         end
 
         @test (@isdefined xdot2)
-        @test length(methods(xdot2)) == 2
+        check_taylorize(xdot2, 10.0)
 
         sol2 = taylorinteg(
             xdot2,
@@ -437,15 +504,14 @@ import Logging: Warn
         @test iszero(norm(tv2 - tv2p, Inf))
         @test iszero(norm(xv2 - xv2p, Inf))
 
-        dv = xdot2(sol2p.p[3], nothing, tt)
         rv = TI._allocate_jetcoeffs!(Val(xdot2), tt, sol2p.p[1], nothing)
-        dvn = xdot2(sol2p.p[3], nothing, tt, rv)
-        @test dv == dvn
+        check_taylorize2(xdot2, sol2p.p[3], nothing, tt, rv)
 
         # Passing a parameter
         @taylorize xdot3(x, p, t) = p + zero(t) # `zero(t)` can be avoided here
 
         @test (@isdefined xdot3)
+        check_taylorize(xdot3, 10.0, -10)
 
         sol3 = taylorinteg(
             xdot3,
@@ -528,16 +594,16 @@ import Logging: Warn
 
     # Pendulum integration
     @testset "Integration of the pendulum and DiffEqs interface" begin
-        TaylorIntegration.@taylorize2 function pendulum!(dx::Array{T,1}, x::Array{T,1}, p, t) where {T}
+        @taylorize2 function pendulum!(dx::Array{T,1}, x::Array{T,1}, p, t) where {T}
             dx[1] = x[2]
             dx[2] = -sin(x[1])
             nothing
         end
 
         @test (@isdefined pendulum!)
-        @test length(methods(pendulum!)) == 2
 
         q0 = [pi - 0.001, 0.0]
+        check_taylorize(pendulum!, q0)
         sol2 = taylorinteg(
             pendulum!,
             q0,
@@ -570,10 +636,7 @@ import Logging: Warn
         tt = Taylor1(_order)
         dq = zero.(sol2p.p[3,:])
         rv = TI._allocate_jetcoeffs!(Val(pendulum!), tt, sol2p.p[3,:], dq, nothing)
-        pendulum!(dq, sol2p.p[3,:], nothing, tt)
-        dqn = zero.(sol2p.p[3,:])
-        pendulum!(dqn, sol2p.p[3,:], nothing, tt, rv)
-        @test dq == dqn
+        check_taylorize2(pendulum!, sol2p.p[3,:], nothing, tt, rv)
 
         prob = ODEProblem(pendulum!, q0, (t0, tf), nothing) # no parameters
         sol1 = solve(prob, TaylorMethod(_order), abstol = _abstol, parse_eqs = true)
@@ -614,12 +677,12 @@ import Logging: Warn
     # Complex dependent variables
     @testset "Complex dependent variable" begin
         cc = complex(0.0, 1.0)
-        TaylorIntegration.@taylorize2 eqscmplx(x, p, t) = cc * x
+        @taylorize2 eqscmplx(x, p, t) = cc * x
 
         @test (@isdefined eqscmplx)
-        @test length(methods(eqscmplx)) == 2
 
         cx0 = complex(1.0, 0.0)
+        check_taylorize(eqscmplx, cx0)
         sol1 = taylorinteg(
             eqscmplx,
             cx0,
@@ -649,18 +712,15 @@ import Logging: Warn
         @test iszero(norm(xv1 - xv1p, Inf))
 
         tt = Taylor1(_order)
-        dq = zero.(sol1p.p[3])
         rv = TI._allocate_jetcoeffs!(Val(eqscmplx), tt, sol1p.p[3], nothing)
-        dq = eqscmplx(sol1p.p[3], nothing, tt)
-        dqn = zero.(sol1p.p[3])
-        dqn = eqscmplx(sol1p.p[3], nothing, tt, rv)
-        @test dq == dqn
+        check_taylorize2(eqscmplx, sol1p.p[3], nothing, tt, rv)
 
 
         # Using `local` for the constant value
         @taylorize eqscmplx2(x, p, t) = (local cc1 = Complex(0.0, 1.0); cc1 * x)
 
         @test (@isdefined eqscmplx2)
+        check_taylorize(eqscmplx2, cx0)
         sol2 = taylorinteg(
             eqscmplx2,
             cx0,
@@ -692,6 +752,7 @@ import Logging: Warn
         # Passing a parameter
         @taylorize eqscmplx3(x, p, t) = p * x
         @test (@isdefined eqscmplx3)
+        check_taylorize(eqscmplx3, cx0, cc)
         sol3 = taylorinteg(
             eqscmplx3,
             cx0,
@@ -748,6 +809,7 @@ import Logging: Warn
         @test (@isdefined eqs3!)
         z0 = complex(0.0, 1.0)
         zz0 = [z0, z0]
+        check_taylorize(eqs3!, zz0)
         ts = 0.0:pi:2pi
 
         zsol =
@@ -784,8 +846,7 @@ import Logging: Warn
             nothing,
             rv,
         )
-        @test typeof(rv.v0) == Vector{Taylor1{ComplexF64}}
-        @test typeof(rv.v1) == Vector{Vector{Taylor1{ComplexF64}}}
+        check_allocations(rv, ComplexF64)
         @test zT[1] == exact_sol(tT, -1, z0)
         @test zT[2] == exact_sol(tT, z0, z0)
     end
@@ -796,7 +857,7 @@ import Logging: Warn
             y = cos(t)
             return y
         end
-        TaylorIntegration.@taylorize2 function integ_cos2(x, p, t)
+        @taylorize2 function integ_cos2(x, p, t)
             local y = cos(t)  # allows to calculate directly `cos(t)` *once*
             yy = y            # needed to avoid an error
             return yy
@@ -804,7 +865,8 @@ import Logging: Warn
 
         @test (@isdefined integ_cos1)
         @test (@isdefined integ_cos2)
-        @test length(methods(integ_cos2)) == 2
+        check_taylorize(integ_cos1, 0.0)
+        check_taylorize(integ_cos2, 0.0)
 
         sol11 = taylorinteg(
             integ_cos1,
@@ -858,12 +920,8 @@ import Logging: Warn
         @test iszero(norm(xv12 - xv22, Inf))
 
         tt = Taylor1(_order)
-        dq = zero.(sol22.p[3])
         rv = TI._allocate_jetcoeffs!(Val(integ_cos2), tt, sol22.p[3], nothing)
-        dq = integ_cos2(sol22.p[3], nothing, tt)
-        dqn = zero.(sol22.p[3])
-        dqn = integ_cos2(sol22.p[3], nothing, tt, rv)
-        @test dq == dqn
+        check_taylorize2(integ_cos2, sol22.p[3], nothing, tt, rv)
 
         # Compare to exact solution
         @test norm(xv11[end] - sin(tv11[end]), Inf) < 1.0e-15
@@ -879,6 +937,7 @@ import Logging: Warn
 
         @test (@isdefined integ_vec)
         x0 = [0.0, 1.0]
+        check_taylorize(integ_vec, x0)
         sol11 = taylorinteg(
             integ_vec,
             x0,
@@ -921,6 +980,8 @@ import Logging: Warn
             du[2] = t2
             return du
         end
+        check_taylorize(fff!, [1.0, 0.0])
+        check_taylorize(ggg!, [1.0, 0.0])
 
         solF = taylorinteg(
             ggg!,
@@ -945,7 +1006,7 @@ import Logging: Warn
 
     # Simple harmonic oscillator
     @testset "Simple harmonic oscillator" begin
-        TaylorIntegration.@taylorize2 function harm_osc!(dx, x, p, t)
+        @taylorize2 function harm_osc!(dx, x, p, t)
             local ω = p[1]
             local ω2 = ω^2
             dx[1] = x[2]
@@ -956,6 +1017,7 @@ import Logging: Warn
         @test (@isdefined harm_osc!)
         q0 = [1.0, 0.0]
         p = [2.0]
+        check_taylorize(harm_osc!, q0, p)
         local tf = 300.0
         sol1 = taylorinteg(
             harm_osc!,
@@ -1013,16 +1075,11 @@ import Logging: Warn
         @test qT[1] ≈ cos(tT)
         @test qT[2] ≈ -sin(tT)
 
-        @test length(methods(harm_osc!)) == 2
-        harm_osc!(dqT, qT, [1.0], tT)
-        dqTn = zero.(dqT)
-        harm_osc!(dqTn, qT, [1.0], tT, rv)
-        @test dqT == dqTn
+        check_taylorize2(harm_osc!, qT, [1.0], tT, rv)
 
-        # The macro returns a (parsed) jetcoeffs! function which yields a `MethodError`
-        # (TaylorSeries.pow! requires *two* Taylor series as first arguments) and
-        # therefore it runs with the default jetcoeffs! method. A warning is issued.
-        # To solve it, define as a local variable `ω2 = ω^2`.
+        # The original macro uses TaylorSeries.pow! for ω^2 unless we
+        # define a local variable `ω2 = ω^2`. TaylorizeIR can evaluate
+        # the power of the parameter directly.
         @taylorize function harm_osc_error!(dx, x, p, t)
             local ω = p[1]
             dx[1] = x[2]
@@ -1031,7 +1088,8 @@ import Logging: Warn
         end
 
         @test !isempty(methodswith(Val{harm_osc_error!}, TI.jetcoeffs!))
-        sol2e = (@test_logs (Warn, unable_to_parse(harm_osc_error!)) taylorinteg(
+        use_ir && check_taylorize(harm_osc_error!, q0, p)
+        sol2e = (@test_logs parsing_warnings(harm_osc_error!)... taylorinteg(
             harm_osc_error!,
             q0,
             t0,
@@ -1058,7 +1116,13 @@ import Logging: Warn
             dqT,
             [1.0],
         ))
-        @test_throws MethodError TI.jetcoeffs!(Val(harm_osc_error!), tT, qT, dqT, [1.0], rv)
+        if use_ir
+            @test_logs min_level = Warn TI.jetcoeffs!(Val(harm_osc_error!), tT, qT, dqT, [1.0], rv)
+            @test qT[1] ≈ cos(tT)
+            @test qT[2] ≈ -sin(tT)
+        else
+            @test_throws MethodError TI.jetcoeffs!(Val(harm_osc_error!), tT, qT, dqT, [1.0], rv)
+        end
     end
 
     local tf = 100.0
@@ -1075,6 +1139,7 @@ import Logging: Warn
 
         @test (@isdefined multpendula1!)
         q0 = [pi - 0.001, 0.0, pi - 0.001, 0.0, pi - 0.001, 0.0]
+        check_taylorize(multpendula1!, q0, [NN, nnrange])
         sol1 = taylorinteg(
             multpendula1!,
             q0,
@@ -1116,6 +1181,7 @@ import Logging: Warn
         end
 
         @test (@isdefined multpendula2!)
+        check_taylorize(multpendula2!, q0)
         sol2 = taylorinteg(
             multpendula2!,
             q0,
@@ -1155,6 +1221,7 @@ import Logging: Warn
         end
 
         @test (@isdefined multpendula3!)
+        check_taylorize(multpendula3!, q0, [NN, nnrange])
         sol3 = taylorinteg(
             multpendula3!,
             q0,
@@ -1281,6 +1348,8 @@ import Logging: Warn
         @test (@isdefined kepler2!)
         pars = (2, -1.0)
         q0 = [0.2, 0.0, 0.0, 3.0]
+        check_taylorize(kepler1!, q0, -1.0)
+        check_taylorize(kepler2!, q0, pars)
         sol1 = taylorinteg(
             kepler1!,
             q0,
@@ -1341,7 +1410,7 @@ import Logging: Warn
         @test iszero(norm(tv7p - tv6p, Inf))
         @test iszero(norm(xv7p - xv6p, Inf))
 
-        TaylorIntegration.@taylorize2 function kepler3!(dq, q, p, t)
+        @taylorize2 function kepler3!(dq, q, p, t)
             local mμ = -1.0
             r_p3d2 = (q[1]^2 + q[2]^2)^1.5
 
@@ -1372,6 +1441,8 @@ import Logging: Warn
 
         @test (@isdefined kepler3!)
         @test (@isdefined kepler4!)
+        check_taylorize(kepler3!, q0)
+        check_taylorize(kepler4!, q0)
         sol3 = taylorinteg(
             kepler3!,
             q0,
@@ -1489,11 +1560,7 @@ import Logging: Warn
             rv,
         )
 
-        @test length(methods(kepler3!)) == 2
-        kepler3!(dqT, qT, [1.0], tT)
-        dqTn = zero.(dqT)
-        kepler3!(dqTn, qT, [1.0], tT, rv)
-        @test dqT == dqTn
+        check_taylorize2(kepler3!, qT, [1.0], tT, rv)
 
         qT = q0 .+ zero(tT)
         dqT = similar(qT)
@@ -1525,6 +1592,7 @@ import Logging: Warn
 
             return nothing
         end
+        check_taylorize(kepler1_no_local!, q0, -1.0)
         qT = q0 .+ zero(tT)
         dqT = zero.(qT)
         parse_eqs, rv = (@test_logs min_level = Warn TI._determine_parsing!(
@@ -1590,6 +1658,8 @@ import Logging: Warn
         @test (@isdefined kepler1!)
         @test (@isdefined kepler2!)
         q0 = [0.2, 0.0, 0.0, 3.0]
+        check_taylorize(kepler1!, q0)
+        check_taylorize(kepler2!, q0, -1.0)
         sol1 = taylorinteg(
             kepler1!,
             q0,
@@ -1648,7 +1718,7 @@ import Logging: Warn
         @test iszero(norm(tv2p - tv2, Inf))
         @test iszero(norm(xv2p - xv2, Inf))
 
-        TaylorIntegration.@taylorize2 function kepler3!(dq, q, p, t)
+        @taylorize2 function kepler3!(dq, q, p, t)
             local μ = p
             x, y, px, py = q
             r = sqrt(x^2 + y^2)
@@ -1682,6 +1752,8 @@ import Logging: Warn
 
         @test (@isdefined kepler3!)
         @test (@isdefined kepler4!)
+        check_taylorize(kepler3!, q0, -1.0)
+        check_taylorize(kepler4!, q0)
         sol3 = taylorinteg(
             kepler3!,
             q0,
@@ -1799,11 +1871,7 @@ import Logging: Warn
             rv,
         )
 
-        @test length(methods(kepler3!)) == 2
-        kepler3!(dqT, qT, -1.0, tT)
-        dqTn = zero.(dqT)
-        kepler3!(dqTn, qT, -1.0, tT, rv)
-        @test dqT == dqTn
+        check_taylorize2(kepler3!, qT, -1.0, tT, rv)
 
         qT = q0 .+ zero(tT)
         rv = (@test_logs min_level = Logging.Warn TI._allocate_jetcoeffs!(
@@ -1830,7 +1898,7 @@ import Logging: Warn
         params = [16.0, 45.92, 4.0]
 
         #Lorenz system ODE:
-        TaylorIntegration.@taylorize2 function lorenz1!(dq, q, p, t)
+        @taylorize2 function lorenz1!(dq, q, p, t)
             x, y, z = q
             local σ, ρ, β = p
             dq[1] = σ * (y - x)
@@ -1856,6 +1924,7 @@ import Logging: Warn
         end
 
         q0 = [19.0, 20.0, 50.0] #the initial condition
+        check_taylorize(lorenz1!, q0, params)
         xi = variables!("δ", order = 1, numvars = length(q0), nowarn = true)
 
         sol1 = lyap_taylorinteg(
@@ -1924,16 +1993,11 @@ import Logging: Warn
         @test xv1 == xv2
         @test lv1 == lv2
 
-        @test length(methods(lorenz1!)) == 2
         tT = Taylor1(_order)
         qT = q0 .+ zero(tT)
         dqT = zero.(qT)
-        dq0 = zero.(q0)
-        lorenz1!(dqT, qT, params, tT)
-        dqTn = zero.(dqT)
         rv = TI._allocate_jetcoeffs!(Val(lorenz1!), tT, qT, dqT, params)
-        lorenz1!(dqTn, qT, params, tT, rv)
-        @test dqT == dqTn
+        check_taylorize2(lorenz1!, qT, params, tT, rv)
 
         #Lorenz system ODE:
         @taylorize function lorenz2!(dx, x, p, t)
@@ -1947,6 +2011,7 @@ import Logging: Warn
             dx[3] = x[1] * x[2] - β * x[3]
             nothing
         end
+        check_taylorize(lorenz2!, q0)
 
         #Lorenz system Jacobian (in-place):
         function lorenz2_jac!(jac, x, p, t)
@@ -2127,7 +2192,7 @@ import Logging: Warn
     end
 
 
-    @testset "Tests for throwing errors" begin
+    !use_ir && @testset "Tests for throwing errors" begin
         # Wrong number of arguments
         ex = :(function f_p!(dx, x, p, t, y)
             dx[1] = x[2]
@@ -2169,36 +2234,6 @@ import Logging: Warn
         end)
         @test_throws ArgumentError TI._make_parsed_jetcoeffs(ex)
 
-        # The macro works fine, but the `jetcoeffs!` method does not work
-        # (so the integration would run using `parse_eqs=false`)
-        @taylorize function harm_osc!(dx, x, p, t)
-            local ω = p[1]
-            # local ω2 = ω^2    # Needed this to avoid an error
-            dx[1] = x[2]
-            dx[2] = -(ω^2 * x[1])  # ω^2 -> ω2
-            return nothing
-        end
-        tT = t0 + Taylor1(_order)
-        qT = [1.0, 0.0] .+ zero(tT)
-        parse_eqs, rv =
-            (@test_logs (Warn, unable_to_parse(harm_osc!)) TI._determine_parsing!(
-                true,
-                harm_osc!,
-                tT,
-                qT,
-                similar(qT),
-                [2.0],
-            ))
-        @test !parse_eqs
-        @test_throws MethodError TI.__jetcoeffs!(
-            Val(harm_osc!),
-            tT,
-            qT,
-            similar(qT),
-            [2.0],
-            rv,
-        )
-
         # Error: `@taylorize` allows only to parse up tp 5-index arrays
         ex = :(function err_arr_indx!(Dz, z, p, t)
             n = size(z, 1)
@@ -2217,6 +2252,42 @@ import Logging: Warn
 
     end
 
+    @testset "Power of a parameter in the equations of motion" begin
+        @taylorize function harm_osc!(dx, x, p, t)
+            local ω = p[1]
+            dx[1] = x[2]
+            dx[2] = -(ω^2 * x[1])
+            return nothing
+        end
+        use_ir && check_taylorize(harm_osc!, [1.0, 0.0], [2.0])
+        tT = t0 + Taylor1(_order)
+        qT = [1.0, 0.0] .+ zero(tT)
+        parse_eqs, rv =
+            (@test_logs parsing_warnings(harm_osc!)... TI._determine_parsing!(
+                true,
+                harm_osc!,
+                tT,
+                qT,
+                similar(qT),
+                [2.0],
+            ))
+        @test parse_eqs == use_ir
+        if use_ir
+            @test rv isa TI.TaylorizeIR.Jet
+            @test qT[1] ≈ cos(2tT)
+            @test qT[2] ≈ -2sin(2tT)
+        else
+            @test_throws MethodError TI.__jetcoeffs!(
+                Val(harm_osc!),
+                tT,
+                qT,
+                similar(qT),
+                [2.0],
+                rv,
+            )
+        end
+    end
+
 
     local tf = 2π * 10.0
     @testset "Jet transport with @taylorize macro" begin
@@ -2230,7 +2301,9 @@ import Logging: Warn
         varorder = 4 #the order of the variational expansion
         p = variables!("ξ", numvars = 2, order = varorder, nowarn = true) #TaylorN steup
         q0 = [10.0, 0.0] #the initial conditions
+        check_taylorize(falling_ball!, q0)
         q0TN = q0 + p #parametrization of a small neighbourhood around the initial conditions
+        check_taylorize(falling_ball!, q0TN)
 
         #note that as called below, taylorinteg uses the parsed jetcoeffs! method by default
         solp = (@test_logs min_level = Logging.Warn taylorinteg(
@@ -2294,7 +2367,7 @@ import Logging: Warn
         @test norm(y.x - y_jt, Inf) < 1e-11
 
         # pendulum!
-        TaylorIntegration.@taylorize2 function pendulum!(dx, x, p, t)
+        @taylorize2 function pendulum!(dx, x, p, t)
             dx[1] = x[2]
             dx[2] = -sin(x[1])
             nothing
@@ -2303,7 +2376,9 @@ import Logging: Warn
         varorder = 2 #the order of the variational expansion
         p = variables!("ξ", numvars = 2, order = varorder, nowarn = true) #TaylorN steup
         q0 = [1.3, 0.0] #the initial conditions
+        check_taylorize(pendulum!, q0)
         q0TN = q0 + p #parametrization of a small neighbourhood around the initial conditions
+        check_taylorize(pendulum!, q0TN)
         # T is the librational period == 4Elliptic.K(sin(q0[1]/2)^2)
         T = 4Elliptic.K(sin(q0[1] / 2)^2) # equals 7.019250311844546
         integstep = 0.25 * T #the time interval between successive evaluations of the solution vector
@@ -2355,15 +2430,11 @@ import Logging: Warn
         @test solTN.x == solTNp.x
         @test norm(solTNp.x[:, :]() - xvp, Inf) < 1e-15
 
-        @test length(methods(pendulum!)) == 2
         tT = Taylor1(_order)
         x0TN = Taylor1.(q0TN, _order)
         dx0TN = zero.(x0TN)
-        dx0TNn = zero.(x0TN)
-        pendulum!(dx0TN, x0TN, nothing, tT)
         rv = TI._allocate_jetcoeffs!(Val(pendulum!), tT, x0TN, dx0TN, nothing)
-        pendulum!(dx0TNn, x0TN, nothing, tT, rv)
-        @test dx0TN == dx0TNn
+        check_taylorize2(pendulum!, x0TN, nothing, tT, rv)
 
         dq = 0.0001rand(2)
         q1 = q0 + dq
@@ -2381,6 +2452,7 @@ import Logging: Warn
         dq = 0.001
         t = Taylor1([0.0, 1.0], 10)
         x0T1 = q0 + [0t, t]
+        check_taylorize(pendulum!, x0T1)
         q1 = q0 + [0.0, dq]
         sol = (@test_logs min_level = Logging.Warn taylorinteg(
             pendulum!,
@@ -2433,7 +2505,9 @@ import Logging: Warn
         varorder = 2 #the order of the variational expansion
         p = variables!("ξ", numvars = 4, order = varorder, nowarn = true) #TaylorN setup
         q0 = [0.2, 0.0, 0.0, 3.0]
+        check_taylorize(kepler1!, q0)
         q0TN = q0 + p # JT initial condition
+        check_taylorize(kepler1!, q0TN)
 
         sol = (@test_logs (Warn, max_iters_reached()) taylorinteg(
             kepler1!,
@@ -2626,6 +2700,7 @@ import Logging: Warn
         t0 = 0.0
         x0 = [1.3, 0.0]
         Tend = 7.019250311844546
+        check_taylorize(pendulum!, x0)
 
         #warm-up lap and preliminary tests
         @test_logs (Warn, max_iters_reached()) taylorinteg(
@@ -2711,7 +2786,7 @@ import Logging: Warn
         @test norm(tvS - tvSr, Inf) < 5e-15
     end
 
-    @testset "Tests parsing specific aspects of the expression" begin
+    !use_ir && @testset "Tests parsing specific aspects of the expression" begin
         ex = :(function f!(dq::Array{T,1}, q::Array{T,1}, p, t) where {T}
             aa = my_simple_function(q, p, t)
             for i = 1:length(q)
@@ -2847,6 +2922,10 @@ import Logging: Warn
             end
             nothing
         end
+        check_taylorize(f1!, ones(10))
+        check_taylorize(f1_parsed!, ones(10))
+        check_taylorize(f2!, ones(10))
+        check_taylorize(f3!, ones(10))
 
         x01 = Taylor1.(rand(10), _order)
         dx01 = similar(x01)
@@ -2875,8 +2954,7 @@ import Logging: Warn
             nothing,
         ))
         @test parse_eqs
-        @test typeof(rv.v0) == Vector{Taylor1{Float64}}
-        @test typeof(rv.v1) == Vector{Vector{Taylor1{Float64}}}
+        check_allocations(rv, Float64)
         parse_eqs, rv = (@test_logs min_level = Warn TI._determine_parsing!(
             true,
             f1_parsed!,
@@ -2886,8 +2964,7 @@ import Logging: Warn
             nothing,
         ))
         @test parse_eqs
-        @test typeof(rv.v0) == Vector{Taylor1{Float64}}
-        @test typeof(rv.v1) == Vector{Vector{Taylor1{Float64}}}
+        check_allocations(rv, Float64)
         parse_eqs, rv = (@test_logs min_level = Warn TI._determine_parsing!(
             true,
             f2!,
@@ -2897,8 +2974,7 @@ import Logging: Warn
             nothing,
         ))
         @test parse_eqs
-        @test typeof(rv.v0) == Vector{Taylor1{Float64}}
-        @test typeof(rv.v1) == Vector{Vector{Taylor1{Float64}}}
+        check_allocations(rv, Float64)
         parse_eqs, rv = (@test_logs min_level = Warn TI._determine_parsing!(
             true,
             f3!,
@@ -2908,8 +2984,7 @@ import Logging: Warn
             nothing,
         ))
         @test parse_eqs
-        @test typeof(rv.v0) == Vector{Taylor1{Float64}}
-        @test typeof(rv.v1) == Vector{Vector{Taylor1{Float64}}}
+        check_allocations(rv, Float64)
 
         @test x01 == x01p
         @test x01p == x02
@@ -2975,6 +3050,8 @@ import Logging: Warn
         x0 = 10randn(2N)
         t = Taylor1(_order)
         μ = 1e-7rand(N)
+        check_taylorize(harmosc1dchain!, x0[1:8], μ[1:4])
+        check_taylorize(harmosc1dchain_threads!, x0[1:8], μ[1:4])
         x = Taylor1.(x0, order(t))
         dx = similar(x)
         t_ = deepcopy(t)
@@ -3029,21 +3106,25 @@ import Logging: Warn
     end
 
     # Issue 106: allow calls to macro from Julia packages
-    @testset "Test @taylorize use in modules/packages" begin
-        # TestPkg is a local (unregistered) Julia package which tests the use
-        # of @taylorize inside module TestPkg. We test the direct use of
-        # @taylorize, as well as _make_parsed_jetcoeffs, to check that
-        # everything is compiled fine. Finally, we check that the parsed
-        # jetcoeffs! expressions (nex1, nex2, nex3) generated from inside Test Pkg
-        # are equivalent to (nex_1, nex_2, nex_3) generated here
+    !use_ir && @testset "Test @taylorize use in modules/packages" begin
+        # TestPkg is a local (unregistered) Julia package. Check both macros
+        # in the package and compare the expressions returned by the parser.
         Pkg.develop(Pkg.PackageSpec(path = joinpath(@__DIR__, "TestPkg")))
-        using TestPkg
-        nex1_, nall1_ = TI._make_parsed_jetcoeffs(TestPkg.ex1)
-        nex2_, nall2_ = TI._make_parsed_jetcoeffs(TestPkg.ex2)
-        nex3_, nall3_ = TI._make_parsed_jetcoeffs(TestPkg.ex3)
-        @test length(TestPkg.nex1.args[2].args) == length(nex1_.args[2].args)
-        @test length(TestPkg.nex2.args[2].args) == length(nex2_.args[2].args)
-        @test length(TestPkg.nex3.args[2].args) == length(nex3_.args[2].args)
-        Pkg.rm("TestPkg")
+        try
+            using TestPkg
+            x0, μ = TestPkg.x0[1:8], TestPkg.μ[1:4]
+            check_taylorize(TestPkg.xdot1, 1.0)
+            check_taylorize(TestPkg.f1!, x0, μ)
+            check_taylorize(TestPkg.IR.xdot1, 1.0; ir = true)
+            check_taylorize(TestPkg.IR.f1!, x0, μ; ir = true)
+            nex1_, nall1_ = TI._make_parsed_jetcoeffs(TestPkg.ex1)
+            nex2_, nall2_ = TI._make_parsed_jetcoeffs(TestPkg.ex2)
+            nex3_, nall3_ = TI._make_parsed_jetcoeffs(TestPkg.ex3)
+            @test length(TestPkg.nex1.args[2].args) == length(nex1_.args[2].args)
+            @test length(TestPkg.nex2.args[2].args) == length(nex2_.args[2].args)
+            @test length(TestPkg.nex3.args[2].args) == length(nex3_.args[2].args)
+        finally
+            Pkg.rm("TestPkg")
+        end
     end
 end

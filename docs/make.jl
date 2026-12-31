@@ -19,7 +19,10 @@ makedocs(
             "common.md",
         ],
         "Optimizing: `@taylorize`" => "taylorize.md",
-        "API" => "api.md",
+        "API" => [
+            "TaylorIntegration" => "api.md",
+            "TaylorizeIR" => "taylorize_ir_api.md",
+        ],
     ],
 )
 

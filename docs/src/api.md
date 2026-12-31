@@ -33,6 +33,6 @@ Public = false
 ## Index
 
 ```@index
-Pages = ["api.md"]
+Pages = ["api.md", "taylorize_ir_api.md"]
 Order = [:function]
 ```

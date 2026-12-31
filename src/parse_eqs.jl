@@ -65,6 +65,15 @@ end
 
 
 """
+    AbstractRetAlloc{T <: Number}
+
+Auxiliary variables returned by `_allocate_jetcoeffs!` for Taylor expansions
+of type `T`. Each method of `jetcoeffs!` uses the storage allocated for the
+corresponding equations of motion.
+"""
+abstract type AbstractRetAlloc{T<:Number} end
+
+"""
     RetAlloc{T <: Number}
 
 Struct related to the returned variables that are pre-allocated when
@@ -75,7 +84,7 @@ Struct related to the returned variables that are pre-allocated when
     - `v3`   : Vector{Array{T,3}}
     - `v4`   : Vector{Array{T,4}}
 """
-struct RetAlloc{T<:Number}
+struct RetAlloc{T<:Number} <: AbstractRetAlloc{T}
     v0::Array{T,1}
     v1::Vector{Array{T,1}}
     v2::Vector{Array{T,2}}

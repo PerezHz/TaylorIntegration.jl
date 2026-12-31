@@ -13,33 +13,14 @@ x0 = 10randn(2N)
 x0[N] = -sum(x0[1:N-1] .* μ[1:N-1]) / μ[N]
 x0[2N] = -sum(x0[N+1:2N-1] .* μ[1:N-1]) / μ[N]
 
-@taylorize xdot1(x, p, t) = b1 - x^2
+include("equations.jl")
 
-@taylorize function f1!(dq, q, params, t)
-    local N = Int(length(q) / 2)
-    local _eltype_q_ = eltype(q)
-    local μ = params
-    X = Array{_eltype_q_}(undef, N, N)
-    accX = Array{_eltype_q_}(undef, N) #acceleration
-    for j = 1:N
-        accX[j] = zero(q[1])
-        dq[j] = q[N+j]
-    end
-    #compute accelerations
-    for j = 1:N
-        for i = 1:N
-            if i == j
-            else
-                X[i, j] = q[i] - q[j]
-                temp_001 = accX[j] + (μ[i] * X[i, j])
-                accX[j] = temp_001
-            end #if i != j
-        end #for, i
-    end #for, j
-    for i = 1:N
-        dq[N+i] = accX[i]
-    end
-    nothing
+module IR
+
+using TaylorIntegration.TaylorizeIR: @taylorize
+
+include("equations.jl")
+
 end
 
 function f2!(dq, q, params, t)
