@@ -9,6 +9,16 @@ successive increments of `n`, including those in other functions.
 """
 @inline apply(j, k, n, f::F, args...) where {F} = @inline j(k, n, f, args...)
 
+# At order zero compile the product and quotient once for all the
+# occurrences in the equations. Inline the recursions at higher orders.
+@inline function apply(
+    j, k, n, f::Union{typeof(*),typeof(/)},
+    a::Taylor1{<:AbstractFloat}, b::Taylor1{<:AbstractFloat},
+)
+    iszero(k) && return @noinline j(0, n, f, a, b)
+    return @inline j(k, n, f, a, b)
+end
+
 """
     (j::Jet)(k, n, Core._apply_iterate, iter, f, args...)
 
@@ -133,13 +143,14 @@ end
         # Going through apply here can lose the type of the offset inside
         # a function with captured variables.
         # Julia passes f itself to the method for keyword arguments.
-        # Let Julia decide whether to inline calls to another method
-        # of the same function or calls that forward all arguments.
-        # Inlining a large system can compile it twice, for order zero
-        # and for the remaining orders.
+        # Let Julia decide whether to inline a call that forwards all
+        # arguments unchanged. For floating-point coefficients, inline
+        # another method of f if the arguments change. In jet transport
+        # this can compile a large system twice with little gain.
         direct = (operands[1] isa GlobalRef && operands[1].mod === Core) ||
-            f in operands || operands[1] === GlobalRef(meta.method.module, meta.method.name) ||
-            isequal(@view(operands[2:end]), inputs)
+            f in operands || isequal(@view(operands[2:end]), inputs) ||
+            (!(j <: Jet{<:AbstractFloat}) &&
+                operands[1] === GlobalRef(meta.method.module, meta.method.name))
         call = direct ? Expr(:call, IRTools.self, k, n, operands...) :
             Expr(:call, apply, IRTools.self, k, n, operands...)
         if length(operands) == 3 && haskey(targets, v) &&
@@ -166,7 +177,8 @@ end
                 # A captured array is the same on each iteration of the loop.
                 field = fields[operands[2]]
                 ok = get!(checked, field) do
-                    pushfirst!(ir, Expr(:call, writable, IRTools.self, f, field))
+                    i = length(checked) + 1
+                    pushfirst!(ir, Expr(:call, writable, IRTools.self, f, field, i))
                 end
                 call = Expr(:call, assign_captured!, IRTools.self, k, n, ok, operands[2:end]...)
             else

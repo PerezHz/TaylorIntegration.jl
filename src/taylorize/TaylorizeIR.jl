@@ -70,6 +70,8 @@ mutable struct Jet{T,S,N} <: TI.AbstractRetAlloc{Taylor1{T}}
     used::Int
     # Check assignments in other functions without searching all the arrays.
     const owned::Base.IdSet{Array}
+    # Arrays captured by a function and checked during this step.
+    const captured::Vector{Array}
     # Expansions known to all orders and whether they are still available
     # as initial conditions for a nested call to jetcoeffs!.
     const complete::Vector{Pair{Taylor1{T},Bool}}
@@ -87,7 +89,7 @@ function Jet(t::Taylor1{S}, rhs::Array{Taylor1{T}}, x::Taylor1{T} = t, parent = 
     shifts = T === S ? complete : Pair{Taylor1{S},Bool}[]
     return Jet(
         order(t), tmp, times, 0, zero(x), rhs, Array[], Int[], 0, Base.IdSet{Array}(),
-        complete, shifts, t, parent, nothing, false,
+        Array[], complete, shifts, t, parent, nothing, false,
     )
 end
 
@@ -163,6 +165,7 @@ known to all orders at the previous step.
 @inline function reset!(j, t)
     check_order(j, t)
     j.time = t
+    empty!(j.captured)
     empty!(j.complete)
     j.shifts === j.complete || empty!(j.shifts)
     return nothing
@@ -173,6 +176,17 @@ include("arrays.jl")
 include("nested.jl")
 include("threads.jl")
 include("transform.jl")
+
+"""
+    initial_order!(j, f!, x, params, t)
+
+Evaluate the equations of motion at order zero. Use the same compiled
+method when allocating the auxiliary variables and at the beginning of
+each integration step.
+"""
+@noinline function initial_order!(j, f::F, x, params::P, t) where {F,P}
+    return @inline j(0, 0, f, j.rhs, x, params, t)
+end
 
 """
     allocate(f, t, x, params)
@@ -191,7 +205,7 @@ end
 function allocate(f::F, t, x, dx, params) where {F}
     j = Jet(t, Array{eltype(dx)}(undef, size(dx)), first(x))
     init_rhs!(j, x, dx)
-    j(0, 0, f, j.rhs, x, params, t)
+    initial_order!(j, f, x, params, t)
     return j
 end
 
@@ -257,11 +271,10 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
     count = (0, 0, 0)
     for k in 0:j.degree-1
         j.used = j.ntime = 0
-        # Inline the equations only for k > 0. Julia can then omit the
-        # code specific to order zero, including the calls to grow!
-        # for additional temporary Taylor expansions.
+        # For k > 0 Julia can omit the calls to grow! for additional
+        # temporary Taylor expansions when inlining the equations.
         _, n = if iszero(k)
-            j(0, 0, f, rhs, x, params, t)
+            initial_order!(j, f, x, params, t)
         else
             @inline j(k, 0, f, rhs, x, params, t)
         end

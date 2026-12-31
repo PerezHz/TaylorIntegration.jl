@@ -201,8 +201,10 @@ end
 @testset "Assignments to captured arrays" begin
     q = [0.2, 0.3, 0.5, 0.7]
     j = check_coefficients(captured!, q, (true, true), 16)
-    # A later step may read q through the same helper but may not modify it.
     args = TI.init_expansions(0.0, q, 16)
+    # The same function can capture a different array within a step.
+    @test_throws ArgumentError j(0, 0, write_sines!, args[2], args[2], true)
+    # A later step may read q through the same helper but may not modify it.
     TI.jetcoeffs!(Val(captured!), args..., (false, false), j)
     ref = TI.init_expansions(0.0, q, 16)
     TI.jetcoeffs!(captured!, ref..., similar(ref[2]), (false, false))
@@ -413,6 +415,31 @@ end
     a = p[]
     Threads.@threads for i in eachindex(x)
         dx[i] = x[i] * a[i]
+    end
+    return nothing
+end
+
+@taylorize function switched!(dx, x, p, t)
+    if p[]
+        return switched!(Val(true), dx, x, p, t)
+    end
+    return switched!(Val(false), dx, x, p, t)
+end
+
+function switched!(::Val{false}, dx, x, p, t)
+    for i in eachindex(x)
+        dx[i] = x[i] / (1 + x[i]^2)
+    end
+    return nothing
+end
+
+function switched!(::Val{true}, dx, x, p, t)
+    a = similar(x)
+    Threads.@threads for i in eachindex(x)
+        # Both assignments to a[i] are needed at each order.
+        a[i] = x[i]^2
+        a[i] = 1 + a[i]
+        dx[i] = x[i] / a[i]
     end
     return nothing
 end
@@ -682,6 +709,14 @@ end
     output = TI.NonDenseOutput()
     u, v = variables(JetSpace(order = 2, variables = [:u, :v]))
     for x0 in ([0.25, 0.5], [0.25 + u, 0.5 + v])
+        # The same cache can be used with either method of the equations.
+        mode = Ref(false)
+        rv = check_coefficients(switched!, x0, mode, 12; t0 = 0.0)
+        for threaded in (true, false, true)
+            mode[] = threaded
+            check_coefficients(switched!, x0, mode, 12; t0 = 0.0, rv, threaded)
+        end
+
         cache = @test_logs TI.init_cache(output, 0.0, x0, 100, 12, threaded!, 0.25)
         @test cache.parse_eqs === Val(true)
         @test cache.rv isa TI.TaylorizeIR.Jet

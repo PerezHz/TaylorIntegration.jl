@@ -158,10 +158,13 @@ end
 
 """
     writable(j, a)
-    writable(j, f, name)
+    writable(j, a, i)
+    writable(j, f, name, i)
 
 Return `true` if the array `a` or the field `name` of `f` is the vector
 of derivatives or a temporary array allocated by `workspace!`.
+When given an index `i`, save the array in `j.captured[i]` for the
+remaining orders of the step.
 """
 @inline function writable(j, a)
     a === j.rhs && return true
@@ -185,23 +188,40 @@ variables and the parameters unchanged.
 end
 
 # An immutable function can capture an array used throughout a loop.
-# Check its destination once per call, without reading an undefined field
-# or rejecting a branch that never writes to the array.
-@inline function writable(j::Jet{T}, f::F, name) where {T,F}
+# Successive orders of a threaded loop usually write to the same arrays.
+# Different functions can use the same index i. Check the array itself
+# before reusing the result of a previous call.
+@inline function writable(j::Jet{T}, f::F, name, i) where {T,F}
     isdefined(f, name) || return false
     a = getfield(f, name)
-    return a isa Array{Taylor1{T}} && writable(j, a)
+    a isa Array{Taylor1{T}} || return false
+    isassigned(j.captured, i) && j.captured[i] === a && return true
+    return writable(j, a, i)
+end
+
+# Keep the check separate from the loop for each captured array.
+@noinline function writable(j, a, i)
+    writable(j, a) || return false
+    i > length(j.captured) && resize!(j.captured, i)
+    j.captured[i] = a
+    return true
 end
 
 """
-    assign_captured!(j, k, n, checked, a, args...)
+    assign_captured!(j, k, n, checked, a, v, I...)
 
 Assign an entry of an array captured by a function. If `writable` has
 already identified the destination, reuse this information in the loop.
 """
-@inline function assign_captured!(j, k, n, checked, a, args...)
-    checked && return assign!(j, k, n, (; workspace = a, n), args...)
-    return apply(j, k, n, setindex!, a, args...)
+@inline function assign_captured!(j, k, n, checked, a, v, I...)
+    checked || return apply(j, k, n, setindex!, a, v, I...)
+    # The operation may have updated the expansion assigned at order
+    # zero. Avoid writing the same entry of the shared array again.
+    if !iszero(k) && v isa Taylor1 && I isa Tuple{Int}
+        i = only(I)
+        isassigned(a, i) && a[i] === v && return a, n
+    end
+    return assign!(j, k, n, (; workspace = a, n), v, I...)
 end
 
 """
