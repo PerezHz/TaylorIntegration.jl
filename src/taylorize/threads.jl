@@ -92,9 +92,14 @@ other tasks if the two tasks share a thread or the wait is long.
 @inline function wait_for(worker, ready)
     # Short loops can finish in less time than it takes to yield.
     # Allow garbage collection even while waiting for another thread.
-    for _ in 1:16384
-        (@atomic :acquire worker.ready) == ready && return nothing
-        GC.safepoint()
+    for _ in 1:2
+        for _ in 1:16384
+            (@atomic :acquire worker.ready) == ready && return nothing
+            GC.safepoint()
+        end
+        # An interactive caller waits for all the groups on the default
+        # thread pool. Give them one more chance to finish before yielding.
+        (ready || Threads.threadpool() !== :interactive) && break
     end
     while (@atomic :acquire worker.ready) != ready
         # A task that threw an exception cannot signal completion.

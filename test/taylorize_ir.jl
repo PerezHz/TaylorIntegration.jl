@@ -655,6 +655,7 @@ record_task(args...) = 0
 (j::TI.TaylorizeIR.Jet)(k, n::Int, ::typeof(record_task)) = (k, n)
 function (j::TI.TaylorizeIR.Jet)(k, n::Int, ::typeof(record_task), p, i, captured, loop)
     captured == k || error("Incorrect order in the threaded loop")
+    Threads.threadpool() === :default || error("Incorrect thread pool in the threaded loop")
     p.tasks[i, k+1, loop] = current_task()
     i == p.fail && k == 2 && error("Failure in the threaded loop")
     return k, n
@@ -696,12 +697,17 @@ end
         # All tasks started by jetcoeffs! must finish even on error.
         @test all(t -> t === current_task() || istaskdone(t), tasks[:, 2, :])
         check_coefficients(threaded_tasks!, x0, p, degree; rv, threaded = true)
+        @test (tasks[1, 1, 1] === current_task()) == (Threads.threadpool() === :default)
         for i in 1:nt
             task = tasks[i, 1, 1]
             @test all(t -> t === task, tasks[i, :, :])
             @test task === current_task() || istaskdone(task)
         end
     end
+    # On the default thread pool the calling task runs the first group.
+    caller = Threads.@spawn :default TI.jetcoeffs!(Val(threaded_tasks!), args..., p, rv)
+    fetch(caller)
+    @test tasks[1, 1, 1] === caller
     check_coefficients(threaded_tasks!, x0, serial, degree; rv)
 end
 
