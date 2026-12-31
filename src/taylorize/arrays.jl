@@ -435,17 +435,21 @@ end
 
 Compute the coefficient of order `k` of each entry of `a * b`. Reserve
 one Taylor expansion per entry and accumulate the products as in
-`TaylorSeries.matmul!`.
+`TaylorSeries.matmul!`. If one factor is constant, only the coefficient
+of order `k` of the other factor is needed.
 """
 function (j::Jet{T})(
-    k, n::Int, ::typeof(*), a::Matrix{Taylor1{T}}, b::VecOrMat{Taylor1{T}},
+    k, n::Int, ::typeof(*),
+    a::Union{Matrix{T},Matrix{Taylor1{T}}},
+    b::Union{VecOrMat{T},VecOrMat{Taylor1{T}}},
 ) where {T<:AbstractFloat}
+    eltype(a) === T && eltype(b) === T && return (a * b, n)
     size(a, 2) == size(b, 1) || throw(DimensionMismatch("Inconsistent matrix dimensions"))
     for x in a
-        check_order(j, x, k)
+        x isa Taylor1 && check_order(j, x, k)
     end
     for x in b
-        check_order(j, x, k)
+        x isa Taylor1 && check_order(j, x, k)
     end
     c = workspace!(j, k, (size(a, 1), Base.tail(size(b))...))
     for col in axes(c, 2), row in axes(c, 1)
@@ -453,7 +457,14 @@ function (j::Jet{T})(
         z = temporary!(j, k, n)
         z[k] = zero(T)
         @inbounds for l in axes(a, 2)
-            TS.muladd!(z, a[row, l], b[l, col], k)
+            x, y = a[row, l], b[l, col]
+            if x isa T
+                z[k] += x * y[k]
+            elseif y isa T
+                z[k] += x[k] * y
+            else
+                TS.muladd!(z, x, y, k)
+            end
         end
         c[row, col] = z
     end

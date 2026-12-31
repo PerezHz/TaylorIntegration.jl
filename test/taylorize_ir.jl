@@ -315,6 +315,13 @@ end
     return nothing
 end
 
+@taylorize function mixed_products!(dx, x, p, t)
+    a, b, c, v = p
+    m = a * (t .* b) + (a .+ t) * b
+    dx .= m * v .+ c * x
+    return nothing
+end
+
 @testset "Temporary arrays" begin
     x0 = [0.2, -0.7, -0.1, 0.9]
     check_coefficients(phases!, x0, nothing, 12)
@@ -325,6 +332,8 @@ end
         b = T[1 2; 0 1; 2 -1]
         x = T[0.25, 0.5]
         j = check_coefficients(matrix_product!, x, (a, b), 8)
+        check_coefficients(mixed_products!, x, (a, b, a * b, x), 8)
+        @test j(0, 0, *, a, b) == (a * b, 0)
         t = Taylor1(T, 8)
         @test_throws DimensionMismatch j(0, 0, +, a .+ t, a[:, 1:1] .+ t)
         args = TI.init_expansions(zero(T), x, 8)
@@ -1047,6 +1056,12 @@ end
     check_coefficients(pendula!, [0.5 + ξ, ξ], 1, 12; t0 = 0.0, rv)
     @test dx[2] == saved[2]
     # A coefficient of a different order requires a new cache.
+    bad_time = deepcopy(t)
+    bad_time.coeffs[3] = Taylor1(3)
+    @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), bad_time, x, dx, 1, rv)
+    bad_dx = deepcopy(dx)
+    bad_dx[2].coeffs[3] = Taylor1(3)
+    @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), t, x, bad_dx, 1, rv)
     x[1].coeffs[3] = Taylor1(3)
     @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), t, x, dx, 1, rv)
 
@@ -1065,6 +1080,13 @@ end
             h = exp(cos(t0) - cos(t0 + Taylor1(8)))
             @test all(k -> x[1][k] ≈ h[k] * x0[1], 0:8)
             @test (@allocated TI.jetcoeffs!(Val(modulated!), t, x, dx, nothing, rv)) == 0
+            # A direct call can also supply the time with real coefficients.
+            # The coefficient of order 8 of the derivative is not computed.
+            dx[1][8][1] = 2.0
+            TI.jetcoeffs!(Val(modulated!), t0 + Taylor1(8), x, dx, nothing, rv)
+            @test all(k -> x[1][k] ≈ h[k] * x0[1], 0:8)
+            @test all(k -> dx[1][k] ≈ (k + 1) * x[1][k+1], 0:7)
+            @test dx[1][8][1] == 2.0
             sol = taylorinteg!(output, modulated!, x0, t0, 1.0, 1e-14, cache, nothing)
             @test sol.x[end, 1] ≈ exp(cos(t0) - cos(1.0)) * x0[1]
         end

@@ -44,11 +44,16 @@ end
     res::Taylor1{Taylor1{T}},
     a::Taylor1{Taylor1{T}},
     k::Int,
+    dx = nothing,
 ) where {T<:TaylorSeries.NumberNotSeriesN}
     # The equations may return a polynomial of a different order.
     dest, src = res[k].coeffs, a[k-1].coeffs
-    for i in eachindex(dest, src)
-        @inbounds dest[i] = src[i] / k
+    # When requested, save the derivative in the same loop.
+    deriv = isnothing(dx) ? nothing : dx[k-1].coeffs
+    indices = isnothing(deriv) ? eachindex(dest, src) : eachindex(dest, src, deriv)
+    @inbounds for i in indices
+        dest[i] = src[i] / k
+        isnothing(deriv) || (deriv[i] = src[i])
     end
     return nothing
 end

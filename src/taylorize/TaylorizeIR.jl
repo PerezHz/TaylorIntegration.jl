@@ -277,12 +277,16 @@ function coefficients!(f::F, t, x, params::P, j) where {F,P}
     return nothing
 end
 
-function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
+function coefficients!(f::F, t, x, dx, params::P, j::Jet{T}) where {F,P,T}
     rhs = j.rhs
     reset!(j, t)
     init_rhs!(j, x, dx)
     indices = eachindex(x, dx, rhs)
     iszero(j.degree) && return nothing
+    # solcoeff! visits each coefficient of the polynomial in the initial
+    # perturbation. If these are numbers, save them in dx at the same time.
+    # Higher nested expansions require a copy of their coefficient arrays.
+    save_in_loop = T <: Taylor1 && TS.numtype(j.aux[0]) <: TS.NumberNotSeries
     count = (0, 0, 0)
     for k in 0:j.degree-1
         j.used = j.ntime = 0
@@ -294,9 +298,14 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
         count = check_count(k, (n, j.used, j.ntime), count)
         @inbounds for i in indices
             check_order(j, rhs[i], k)
-            TI.solcoeff!(x[i], rhs[i], k + 1)
+            if save_in_loop
+                TI.solcoeff!(x[i], rhs[i], k + 1, dx[i])
+            else
+                TI.solcoeff!(x[i], rhs[i], k + 1)
+            end
         end
     end
+    save_in_loop && return nothing
     # Only the coefficients of orders 0 through degree-1 have been computed.
     for i in indices
         # Taylor polynomials have their own coefficient arrays.
@@ -362,7 +371,9 @@ macro taylorize(ex)
         end
         function TI.jetcoeffs!(::Val{$f}, t::Taylor1{S}, $(args...), params::P,
                 rv::Jet{T,R,$dim}) where {S<:Union{Real,Taylor1},T<:Number,$(dims...),P,R}
-            time = TI.timejet(t, x)
+            # coefficients! checks the orders of t and x against the cache.
+            # A direct call may still supply a time with real coefficients.
+            time = S === R ? t : TI.timejet(t, x)
             return with_workers(rv) do
                 coefficients!($f, time, $(vars...), params, rv)
             end
