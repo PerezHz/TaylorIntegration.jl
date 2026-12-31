@@ -304,7 +304,11 @@ for (sine, cosine, both, rule) in (
         else
             check_order(j, a, k)
             s, c = temporary!(j, k, n+1, T), temporary!(j, k, n+2, T)
-            $rule(s, c, a, k)
+            if T <: AbstractFloat
+                @inline $rule(s, c, a, k)
+            else
+                $rule(s, c, a, k)
+            end
         end
         return (f === $sine ? s : f === $cosine ? c : (s, c)), n+2
     end
@@ -451,9 +455,9 @@ without promoting the coefficients.
         aux = temporary!(j, k, n+2, T)
         n += 1
     end
-    # Inlining helps scalar arithmetic. For jet transport let TaylorSeries
-    # choose the recursion, including that for the square.
-    if T <: AbstractFloat
+    # For a square, inlining pow! leaves only the call to sqr! in
+    # the recursion, also for jet transport.
+    if T <: AbstractFloat || r == 2
         @inline TS.pow!(c, a, aux, r, k)
     elseif T <: TaylorN && r isa Integer && r < 0
         # As in TaylorSeries, use the real power recurrence for negative

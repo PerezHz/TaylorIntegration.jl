@@ -268,7 +268,7 @@ function coefficients!(f::F, t, x, params::P, j) where {F,P}
     count = (0, 0, 0)
     for k in 0:j.degree-1
         j.used = j.ntime = 0
-        dx, n = j(k, 0, f, x, params, t)
+        dx, n = @inline j(k, 0, f, x, params, t)
         dx, n = expansion!(j, k, n, dx)
         count = check_count(k, (n, j.used, j.ntime), count)
         check_order(j, dx, k)
