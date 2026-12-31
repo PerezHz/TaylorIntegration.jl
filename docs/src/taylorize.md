@@ -237,7 +237,9 @@ variables and order in `u` and `v` as the initial conditions.
   `constant_term(x[i])`. The number of iterations of a loop may change
   from one integration step to the next.
 - For systems of ODEs, assign all the entries of `dx` and leave `x` and the
-  parameters unchanged. Temporary arrays, dotted operations such as
+  parameters unchanged. When calling `jetcoeffs!` directly, use Taylor
+  expansions for `dx` independent of those in `x` and the parameters.
+  Temporary arrays, dotted operations such as
   `sin.(x)`, and sums and products over arrays are supported. Do not retain
   references to temporary arrays between evaluations.
 - We can also use `@simd` and `@inbounds` in the equations of motion.

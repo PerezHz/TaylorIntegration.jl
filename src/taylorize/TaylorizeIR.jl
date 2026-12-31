@@ -328,7 +328,16 @@ function coefficients!(f::F, t, x, dx, params::P, j) where {F,P}
     for i in indices
         # Taylor polynomials have their own coefficient arrays.
         # Keep these independent of the state and temporary expansions.
-        if rhs[i][0] isa TS.AbstractSeries
+        if rhs[i][0] isa Taylor1 && TS.numtype(j.aux[0]) <: TS.NumberNotSeries
+            # For Taylor1 coefficients we can copy the numerical entries directly.
+            a, b = dx[i].coeffs, rhs[i].coeffs
+            @inbounds for k in 1:j.degree
+                dest, src = a[k].coeffs, b[k].coeffs
+                for l in eachindex(dest, src)
+                    dest[l] = src[l]
+                end
+            end
+        elseif rhs[i][0] isa TS.AbstractSeries
             for k in 0:j.degree-1
                 TS.identity!(dx[i], rhs[i], k)
             end

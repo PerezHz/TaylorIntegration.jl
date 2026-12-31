@@ -980,6 +980,52 @@ end
     end
 end
 
+@taylorize function reversed_loop!(dx, x, indices, t)
+    n = length(x)
+    for i in indices
+        dx[n+1-i] = x[i]
+    end
+    return nothing
+end
+
+@taylorize function previous!(dx, x, n, t)
+    for i in n:-1:2
+        dx[i] = dx[i-1]
+    end
+    dx[1] = x[1]
+    return nothing
+end
+
+@testset "Derivatives assigned in a loop" begin
+    u = only(variables(JetSpace(order = 2, variables = [:u])))
+    for a in (0.25 + Taylor1(4), 0.25 + u)
+        x0 = [a, 2a]
+        rv = check_coefficients(reversed_loop!, x0, [1, 2], 8; t0 = 0.0)
+
+        # Two assignments need not replace both entries. Reuse the cache
+        # with different indices and a common expansion for the derivatives.
+        for indices in ([1, 2], [2, 2], [1], Int[], [2, 1])
+            t, x, dx = TI.init_expansions(0.0, x0, 8)
+            dx[1][0] = 3a
+            dx[1][8] = 5a
+            dx[2] = dx[1]
+            TI.jetcoeffs!(Val(reversed_loop!), t, x, dx, indices, rv)
+            @test x[1][1] == (2 in indices ? 2a : 3a)
+            @test x[2][1] == (1 in indices ? a : 3a)
+            @test dx[1][8] == 5a
+        end
+
+        # Reading dx or passing it to another function requires the
+        # original entries to remain available during the computation.
+        for (f, p) in ((previous!, 2), (forward_pendula!, 1))
+            t, x, dx = TI.init_expansions(0.0, x0, 8)
+            rv = TI._allocate_jetcoeffs!(Val(f), t, x, dx, p)
+            TI.jetcoeffs!(Val(f), t, x, dx, p, rv)
+            @test x[2][1] ≈ (f === previous! ? zero(a) : -sin(a))
+        end
+    end
+end
+
 @testset "Arrays of derivatives" begin
     t = Taylor1(Rational{Int}, 5)
     x = [Taylor1(a, 5) for a in [1.0 2.0; 3.0 4.0]]
