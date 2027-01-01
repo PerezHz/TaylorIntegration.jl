@@ -373,7 +373,7 @@ contain the coefficients of orders `0` through `k-1`.
 """
 function coefficients!(f::F, t, x, params::P, j::Jet{T}) where {F,P,T}
     check_order(j, t)
-    reset!(j, t)
+    @inline reset!(j, t)
     (j.state::Vector{Taylor1{T}})[1] = x
     check_order(j, x)
     count = (0, 0, 0)
