@@ -40,6 +40,13 @@ end
 @taylorize scalar(x, f, t) = f(x)
 @taylorize decay(x, p, t; rate = 2) = -rate * x
 
+# Only the method for a system of ODEs uses @taylorize.
+growth(x, a, t) = a * x
+@taylorize function growth(dx, x, a, t)
+    dx[1] = a * x[1]
+    return nothing
+end
+
 force(q::Taylor1) = -sin(q)
 
 function pendulum!(dx, x, n, i)
@@ -68,6 +75,12 @@ end
 @testset "Scalar equations and systems of ODEs" begin
     @test occursin("Riccati equation", string(@doc riccati))
     @test occursin("independent pendula", string(@doc pendula!))
+    for t in (0.0, 0.0:0.1:1.0)
+        cache = @test_logs TI.init_cache(Val(false), t, 1.0, 100, 16, growth, 0.5)
+        @test cache.parse_eqs === Val(false)
+        cache = @test_logs TI.init_cache(Val(false), t, [1.0], 100, 16, growth, 0.5)
+        @test cache.parse_eqs === Val(true)
+    end
     check_coefficients(decay, 0.25, nothing, 12)
     for T in (Float32, Float64)
         x0 = T[0.6, 1.2, 0.1, -0.5]

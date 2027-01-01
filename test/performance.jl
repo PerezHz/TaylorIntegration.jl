@@ -163,5 +163,13 @@ end
         end
         @test TaylorIntegration._has_parsed_method(TaylorIntegration.jetcoeffs!, perf_kepler1!)
         @test !TaylorIntegration._has_parsed_method(TaylorIntegration.jetcoeffs!, sin)
+
+        # A system of ODEs has one more argument than a scalar equation.
+        for (g, n) in ((TaylorIntegration._allocate_jetcoeffs!, 4), (TaylorIntegration.jetcoeffs!, 5))
+            @test TaylorIntegration._has_parsed_method(g, perf_riccati, n)
+            @test !TaylorIntegration._has_parsed_method(g, perf_riccati, n + 1)
+            @test !TaylorIntegration._has_parsed_method(g, perf_pendulum!, n)
+            @test TaylorIntegration._has_parsed_method(g, perf_pendulum!, n + 1)
+        end
     end
 end

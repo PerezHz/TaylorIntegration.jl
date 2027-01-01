@@ -183,15 +183,24 @@ integration loops call [`taylorstep!`](@ref) without runtime dispatch.
 
 # _has_parsed_method
 """
-    _has_parsed_method(g, f) -> Bool
+    _has_parsed_method(g, f, nargs = nothing) -> Bool
+    _has_parsed_method(Val{f}, candidates) -> Bool
 
 Return `true` if the generic function `g` (`jetcoeffs!` or `_allocate_jetcoeffs!`)
 has a method whose first argument is `Val{f}`, i.e., a method created by
-[`@taylorize`](@ref) for `f`.
-This is equivalent to `!isempty(methodswith(Val{f}, g))`, but it is much cheaper.
+[`@taylorize`](@ref) for `f`. If given, `nargs` is the number of arguments
+including `Val(f)`. Otherwise the check is equivalent to
+`!isempty(methodswith(Val{f}, g))`, but it is much cheaper.
+
+The second method checks the list of methods `candidates` obtained with `methods`.
 """
-function _has_parsed_method(g, f, candidates = methods(g, Tuple{Val{f},Vararg{Any}}))
+function _has_parsed_method(g, f, nargs = nothing)
     V = Val{f}
+    args = isnothing(nargs) ? Tuple{V,Vararg{Any}} : Tuple{V,Vararg{Any,nargs-1}}
+    return _has_parsed_method(V, methods(g, args))
+end
+
+function _has_parsed_method(::Type{V}, candidates) where {V<:Val}
     for m in candidates
         sig = Base.unwrap_unionall(m.sig)
         length(sig.parameters) ≥ 2 && sig.parameters[2] == V && return true
@@ -214,6 +223,9 @@ function check_rhs_time(t, f, args...)
     return nothing
 end
 
+# Construct this type only once, instead of at each call to init_cache.
+const NestedExpansion = Taylor1{<:Union{Taylor1,TaylorN}}
+
 # _determine_parsing!
 """
     _determine_parsing!(parse_eqs::Bool, f, t, x, params)
@@ -226,8 +238,8 @@ allocated by `init_expansions`.
 function _determine_parsing!(parse_eqs::Bool, f, t, x, params)
     parse_eqs =
         parse_eqs &&
-        _has_parsed_method(jetcoeffs!, f) &&
-        _has_parsed_method(_allocate_jetcoeffs!, f)
+        _has_parsed_method(_allocate_jetcoeffs!, f, 4) &&
+        _has_parsed_method(jetcoeffs!, f, 5)
 
     if parse_eqs
         try
@@ -246,15 +258,16 @@ function _determine_parsing!(parse_eqs::Bool, f, t, x, params)
 end
 function _determine_parsing!(parse_eqs::Bool, f, t, x, dx, params; independent = false)
 
-    if parse_eqs && _has_parsed_method(jetcoeffs!, f)
+    if parse_eqs
         allocators = methods(_allocate_jetcoeffs!, Tuple{Val{f},Vararg{Any,4}})
-        _has_parsed_method(_allocate_jetcoeffs!, f, allocators) ||
+        _has_parsed_method(Val{f}, allocators) &&
+            _has_parsed_method(jetcoeffs!, f, 6) ||
             return false, _allocate_jetcoeffs!(t, x, dx, params)
         try
             # Preserve dispatch on the five arguments if another method
             # defines its own auxiliary variables for these equations.
             rv = if independent && length(allocators) == 1 &&
-                    eltype(dx) <: Taylor1{<:Union{Taylor1,TaylorN}} &&
+                    eltype(dx) <: NestedExpansion &&
                     applicable(_allocate_jetcoeffs!, Val(f), t, x, dx, params, true)
                 _allocate_jetcoeffs!(Val(f), t, x, dx, params, true)
             else
