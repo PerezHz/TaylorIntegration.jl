@@ -1075,6 +1075,50 @@ end
     end
 end
 
+@taylorize function shared_time!(dx, x, p, t)
+    dx[1] = x[1]
+    dx[2] = sin(t)
+    return nothing
+end
+
+@taylorize function signed_pair!(dx, x, p, t)
+    dx[1] = x[1]
+    dx[2] = -x[2]
+    return nothing
+end
+
+@testset "Shared coefficients in tuples of derivatives" begin
+    # The recursion for sin(t) uses lower coefficients of the time.
+    q0 = [0.25, 0.5]
+    (; t, x, dx, rv) = TI.init_expansions(0.0, q0, 8, shared_time!)
+    rhs, _ = TI.TaylorizeIR.initial_order!(rv, shared_time!, x, nothing, t)
+    @test rhs isa Tuple
+    dx[1] = t
+    TI.jetcoeffs!(Val(shared_time!), t, x, dx, nothing, rv)
+    @test x[2][4] == -1 / 24
+    @test dx[2][3] == -1 / 6
+
+    # The first assignment must leave the time available for the second.
+    (; t, x, dx, rv) = TI.init_expansions(0.0, q0, 8, time_derivative!, 1)
+    dx[1] = t
+    TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)
+    @test dx[2][1] == 1.0
+    @test x[2][2] == 0.5
+
+    # Save the second derivative last, even if the orders differ.
+    for u in (Taylor1(4), only(variables(JetSpace(order = 2, variables = [:u]))))
+        q0 = [0.25 + u, 0.5 - u]
+        (; t, x, dx, rv) = TI.init_expansions(0.0, q0, 8, signed_pair!)
+        @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        dx[1].coeffs[2] = dx[2][0]
+        @test !TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        TI.jetcoeffs!(Val(signed_pair!), t, x, dx, nothing, rv)
+        @test dx[1][1] === dx[2][0]
+        @test dx[2][0] == x[2][1] == -q0[2]
+        @test x[1][2] == q0[1] / 2
+    end
+end
+
 @testset "Time expansion for tuples of derivatives" begin
     q0 = [0.25 + Taylor1(4), 0.5 - Taylor1(4)]
     for cache in (
@@ -1084,12 +1128,12 @@ end
     )
         (; t, x, dx, rv) = cache
         TI.jetcoeffs!(Val(oscillator!), t, x, dx, nothing, rv)
-        @test rv.time === t
+        @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
         saved = t[1]
         t.coeffs[2] = dx[1][0]
         TI.TaylorSeries.identity!(t[1], one(q0[1]))
         TI.jetcoeffs!(Val(oscillator!), t, x, dx, nothing, rv)
-        @test rv.time !== t
+        @test !TI.TaylorizeIR.init_rhs!(rv, x, dx)
         @test dx[2][1] == 1 - q0[2]
         @test x[2][2] == (1 - q0[2]) / 2
 
@@ -1097,7 +1141,7 @@ end
         t.coeffs[2] = saved
         t[1][0] = 2.0
         TI.jetcoeffs!(Val(oscillator!), t, x, dx, nothing, rv)
-        @test rv.time === t
+        @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
         @test dx[2][1] == 2 - q0[2]
         @test x[2][2] == (2 - q0[2]) / 2
     end

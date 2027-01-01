@@ -65,7 +65,7 @@ mutable struct Jet{T,S,N} <: TI.AbstractRetAlloc{Taylor1{T}}
     ntime::Int
     const aux::Taylor1{T}
     const rhs::Array{Taylor1{T},N}
-    # References to the Taylor1 coefficients allocated for dx and t.
+    # References to the polynomials allocated for dx and t.
     storage::Union{Nothing,Matrix{T}}
     const arrays::Vector{Array}
     const lastwrite::Vector{Int}
@@ -84,8 +84,8 @@ mutable struct Jet{T,S,N} <: TI.AbstractRetAlloc{Taylor1{T}}
     # The scope inherited by the tasks is only compared for identity.
     worker_scope::Any
     in_step::Bool
-    # The coefficients of t and dx still have their original storage.
-    direct::Bool
+    # A tuple or a vector of operands can be used to update dx at each order.
+    save_coefficients::Bool
 end
 
 function Jet(t::Taylor1{S}, rhs::Array{Taylor1{T}}, x::Taylor1{T} = t, parent = nothing) where {T,S}
@@ -259,7 +259,8 @@ end
 function allocate(f::F, t, x, dx, params) where {F}
     j = Jet(t, Array{eltype(dx)}(undef, size(dx)), first(x))
     init_rhs!(j, x, dx)
-    initial_order!(j, f, x, params, t)
+    rhs, _ = initial_order!(j, f, x, params, t)
+    j.save_coefficients = rhs isa Tuple || rhs isa Vector{<:Derivative}
     return j
 end
 
@@ -267,18 +268,16 @@ end
     save_derivatives!(j, t, dx)
 
 Keep the polynomials allocated by `init_expansions` for the coefficients
-of `dx` and `t` when saving the time or the operands of sums and differences.
-Column `k+1` contains the coefficients of order `k` of all the derivatives
-and, in the last row, the corresponding coefficient of the time.
+of `dx` and `t` when the derivatives can be saved at each order.
+Column `k+1` contains the coefficients of order `k` of all the derivatives.
+If the time has the same type of coefficients, keep them in the last row.
 """
 save_derivatives!(j, t, dx) = nothing
 
-function save_derivatives!(j::Jet{T}, t, dx) where {T<:Taylor1}
-    # If save_time! made a copy at order zero, j.time is the temporary
-    # expansion. Keep the coefficients of the original time t.
-    t !== j.time || any(a -> a isa Vector{Derivative{T}}, j.arrays) || return
+function save_derivatives!(j::Jet{T,S}, t, dx) where {T<:Union{Taylor1,TaylorN},S}
+    j.save_coefficients || return
     n = length(dx)
-    j.storage = [i <= n ? dx[i][k] : t[k] for i in 1:n+1, k in 0:j.degree]
+    j.storage = T[i <= n ? dx[i][k] : t[k] for i in 1:n+(T === S), k in 0:j.degree]
     return nothing
 end
 
@@ -289,17 +288,19 @@ Give the equations their own array so that `dx[i] = x[l]` does not replace
 the expansion used to store the i-th derivative. The equations may use
 `constant_term(dx[i])` before the first assignment. Keep the entries
 already assigned and initialize the others, e.g., when `dx = similar(x)`.
-Return `true` if the coefficients of `t` and `dx` still have their original storage.
+Return `true` if the derivatives can be saved at each order.
 """
-@noinline function init_rhs!(j::Jet{T}, x, dx, t = j.time) where {T}
-    storage = T <: Taylor1 && dx isa Vector ? j.storage : nothing
-    direct = !isnothing(storage) && size(storage, 1) == length(dx) + 1 &&
-        original(storage, length(dx) + 1, t)
-    direct || check_order(j, t)
+@noinline function init_rhs!(j::Jet{T,S}, x, dx, t = j.time) where {T,S}
+    storage = T <: TS.AbstractSeries && dx isa Vector ? j.storage : nothing
+    direct = !isnothing(storage) && size(storage, 1) == length(dx) + (T === S) &&
+        (T !== S || original(storage, length(dx) + 1, t))
+    direct && T === S || check_order(j, t)
+    shared = false
     @inbounds for i in eachindex(x, dx, j.rhs)
         check_order(j, x[i])
         isassigned(dx, i) || (dx[i] = zero(x[i]))
         a = dx[i]
+        shared |= a === t
         # A direct caller may supply other expansions, or replace one
         # polynomial in dx. Only the original polynomials have already
         # been checked and are known to have independent coefficients.
@@ -307,7 +308,7 @@ Return `true` if the coefficients of `t` and `dx` still have their original stor
         direct || check_order(j, a)
         j.rhs[i] = a
     end
-    return direct
+    return T <: TS.AbstractSeries ? direct : !shared
 end
 
 """
@@ -349,8 +350,8 @@ end
 function coefficients!(f::F, t, x, dx, params::P, j::Jet{T}) where {F,P,T}
     local rhs
     reset!(j, t)
-    j.direct = init_rhs!(j, x, dx, t)
-    storage = j.direct ? j.storage : nothing
+    direct = init_rhs!(j, x, dx, t)
+    storage = direct ? j.storage : nothing
     indices = eachindex(x, dx, j.rhs)
     iszero(j.degree) && return nothing
     count = (0, 0, 0)
@@ -371,17 +372,22 @@ function coefficients!(f::F, t, x, dx, params::P, j::Jet{T}) where {F,P,T}
             @inbounds for i in length(rhs)+1:length(dx)
                 TI.solcoeff!(x[i], dx[i], k + 1)
             end
+            # Save the derivatives at each order only when their coefficients
+            # are independent. Otherwise copy them after the last order.
+            if direct
+                @inbounds for i in eachindex(rhs)
+                    check_order(j, rhs[i], k)
+                    TI.solcoeff!(x[i], rhs[i], k + 1, dx[i])
+                end
+                continue
+            end
         end
         @inbounds for i in (rhs isa Tuple ? eachindex(rhs) : indices)
             check_order(j, rhs[i], k)
-            if rhs isa Tuple
-                TI.solcoeff!(x[i], rhs[i], k + 1, dx[i])
-            else
-                TI.solcoeff!(x[i], rhs[i], k + 1)
-            end
+            TI.solcoeff!(x[i], rhs[i], k + 1)
         end
     end
-    rhs isa Tuple && return nothing
+    rhs isa Tuple && direct && return nothing
     if rhs isa Vector{Derivative{T}}
         isnothing(storage) || return nothing
         return copy_derivatives!(j, dx, j.rhs, rhs)
@@ -420,15 +426,12 @@ Keep the order of the assignments when entries of `dx` share coefficients.
 @noinline function copy_derivatives!(j, dx, rhs, buf)
     # For dx[i] = t, an earlier assignment to dx may change a coefficient
     # of t. The auxiliary expansion is available after the last order.
-    if j.time[0] isa Taylor1
-        for i in eachindex(rhs)
-            rhs[i] === j.time || continue
-            TS.identity!(j.aux, j.time)
-            rhs[i] = j.aux
-        end
+    if any(a -> a === j.time, rhs)
+        TS.identity!(j.aux, j.time)
     end
     # Only the coefficients of orders 0 through degree-1 have been computed.
-    for i in eachindex(dx, rhs)
+    for i in (rhs isa Tuple ? eachindex(rhs) : eachindex(dx, rhs))
+        value = rhs[i] === j.time ? j.aux : rhs[i]
         # Taylor polynomials have their own coefficient arrays.
         # Keep these independent of the state and temporary expansions.
         if !isnothing(buf) && buf[i].op !== identity
@@ -436,21 +439,21 @@ Keep the order of the assignments when entries of `dx` share coefficients.
             @inbounds for k in 0:j.degree-1
                 coefficient!(dx[i].coeffs[k+1].coeffs, j, d, k)
             end
-        elseif rhs[i][0] isa Taylor1 && TS.numtype(j.aux[0]) <: TS.NumberNotSeries
+        elseif value[0] isa Taylor1 && TS.numtype(j.aux[0]) <: TS.NumberNotSeries
             # For Taylor1 coefficients we can copy the numerical entries directly.
-            a, b = dx[i].coeffs, rhs[i].coeffs
+            a, b = dx[i].coeffs, value.coeffs
             @inbounds for k in 1:j.degree
                 dest, src = a[k].coeffs, b[k].coeffs
                 for l in eachindex(dest, src)
                     dest[l] = src[l]
                 end
             end
-        elseif rhs[i][0] isa TS.AbstractSeries
+        elseif value[0] isa TS.AbstractSeries
             for k in 0:j.degree-1
-                TS.identity!(dx[i], rhs[i], k)
+                TS.identity!(dx[i], value, k)
             end
         else
-            copyto!(dx[i].coeffs, 1, rhs[i].coeffs, 1, j.degree)
+            copyto!(dx[i].coeffs, 1, value.coeffs, 1, j.degree)
         end
     end
     return nothing

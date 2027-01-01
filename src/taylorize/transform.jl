@@ -153,20 +153,6 @@ end
     return nothing
 end
 
-"""
-    save_time!(j, k, n, t)
-
-If the time may share a coefficient with a derivative, copy the time
-at order zero and use the same expansion at higher orders.
-"""
-@inline function save_time!(j, k, n, t)
-    if iszero(k) && !j.direct
-        j.time = temporary!(j, k, n+1)
-        TS.identity!(j.time, t)
-    end
-    return j.time
-end
-
 # IRTools.@dynamo supplies the argument types of j(k, n, f, args...).
 # Retrieve Julia's intermediate representation of f(args...) so that the
 # same method is used with or without the macro, including typed arguments.
@@ -205,7 +191,7 @@ end
     n = IRTools.Slot(gensym(:offset), Int)
     start = IRTools.argument!(ir; at=1)
     k = IRTools.argument!(ir; at=1)
-    init = pushfirst!(ir, Expr(:(=), n, start))
+    pushfirst!(ir, Expr(:(=), n, start))
 
     # Look for v = f(x, y) immediately followed by a[i] = v. Count uses
     # of a other than reading its elements. Passing a to a helper or
@@ -269,9 +255,6 @@ end
             !isempty(saved) && writes == get(uses, dx, 0) || return :(return nothing)
             buf = pushfirst!(ir, Expr(:call, GlobalRef(@__MODULE__, :derivatives!), IRTools.self, k))
         else
-            # For f!(dx, x, p, t...) the last argument is a tuple. Keep
-            # the derivatives in j.rhs until all orders have been computed.
-            j <: Jet{<:Taylor1} && meta.method.isva && return :(return nothing)
             # A tuple requires a single assignment to each index in 1:d.
             outputs = Dict(i => v for (a, i, v) in values(targets) if a === dx && i isa Int)
             isempty(outputs) && return :(return nothing)
@@ -370,15 +353,6 @@ end
             value = push!(b, Expr(:call, Core.tuple, (outputs[i] for i in 1:length(outputs))...))
         end
         br.args[1] = push!(b, Expr(:call, Core.tuple, value, n))
-    end
-    if derivatives && !loop && j <: Jet{<:Taylor1} && get(uses, last(inputs), 0) > 0
-        # A coefficient of t may also occur in dx. A tuple writes dx at
-        # each order, so keep the time in the first temporary expansion.
-        t = last(inputs)
-        time = pushfirst!(ir, nothing)
-        IRTools.prewalk!(v -> v === t ? time : v, ir)
-        ir[time] = Expr(:call, GlobalRef(@__MODULE__, :save_time!), IRTools.self, k, start, t)
-        ir[init] = Expr(:(=), n, Expr(:call, +, start, 1))
     end
     derivatives && IRTools.argument!(ir; at=3) # evaluate_order!
     return ir
