@@ -156,10 +156,11 @@ end
 """
     save_time!(j, k, n, t)
 
-Copy the time at order zero and use the same expansion at higher orders.
+If the time may share a coefficient with a derivative, copy the time
+at order zero and use the same expansion at higher orders.
 """
 @inline function save_time!(j, k, n, t)
-    if iszero(k)
+    if iszero(k) && !j.direct
         j.time = temporary!(j, k, n+1)
         TS.identity!(j.time, t)
     end

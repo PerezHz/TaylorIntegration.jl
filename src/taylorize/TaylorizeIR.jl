@@ -84,6 +84,8 @@ mutable struct Jet{T,S,N} <: TI.AbstractRetAlloc{Taylor1{T}}
     # The scope inherited by the tasks is only compared for identity.
     worker_scope::Any
     in_step::Bool
+    # The coefficients of t and dx still have their original storage.
+    direct::Bool
 end
 
 function Jet(t::Taylor1{S}, rhs::Array{Taylor1{T}}, x::Taylor1{T} = t, parent = nothing) where {T,S}
@@ -93,7 +95,7 @@ function Jet(t::Taylor1{S}, rhs::Array{Taylor1{T}}, x::Taylor1{T} = t, parent = 
     shifts = T === S ? complete : Pair{Taylor1{S},Bool}[]
     return Jet(
         order(t), tmp, times, 0, zero(x), rhs, nothing, Array[], Int[], 0, Base.IdSet{Array}(),
-        Array[], complete, shifts, t, parent, nothing, nothing, false,
+        Array[], complete, shifts, t, parent, nothing, nothing, false, false,
     )
 end
 
@@ -161,13 +163,26 @@ coefficients of the dependent variables.
 end
 
 """
+    original(storage, i, a)
+
+Return `true` if the coefficients of `a` are the polynomials stored
+in row `i` of `storage`, in the same order.
+"""
+@inline function original(storage, i, a)
+    size(storage, 2) == length(a.coeffs) || return false
+    @inbounds for k in eachindex(a.coeffs)
+        a.coeffs[k] === storage[i, k] || return false
+    end
+    return true
+end
+
+"""
     reset!(j, t)
 
 Set the time for the new step and discard the list of Taylor expansions
 known to all orders at the previous step.
 """
 @inline function reset!(j, t)
-    check_order(j, t)
     j.time = t
     empty!(j.captured)
     empty!(j.complete)
@@ -249,40 +264,38 @@ function allocate(f::F, t, x, dx, params) where {F}
 end
 
 """
-    save_derivatives!(j, dx)
+    save_derivatives!(j, t, dx)
 
-For sums and differences of dependent variables, keep the polynomials
-allocated by `init_expansions` for the coefficients of `dx` and `t`.
+Keep the polynomials allocated by `init_expansions` for the coefficients
+of `dx` and `t` when saving the time or the operands of sums and differences.
 Column `k+1` contains the coefficients of order `k` of all the derivatives
 and, in the last row, the corresponding coefficient of the time.
 """
-save_derivatives!(j, dx) = nothing
+save_derivatives!(j, t, dx) = nothing
 
-function save_derivatives!(j::Jet{T}, dx) where {T<:Taylor1}
-    any(a -> a isa Vector{Derivative{T}}, j.arrays) || return
+function save_derivatives!(j::Jet{T}, t, dx) where {T<:Taylor1}
+    # If save_time! made a copy at order zero, j.time is the temporary
+    # expansion. Keep the coefficients of the original time t.
+    t !== j.time || any(a -> a isa Vector{Derivative{T}}, j.arrays) || return
     n = length(dx)
-    j.storage = [i <= n ? dx[i][k] : j.time[k] for i in 1:n+1, k in 0:j.degree]
+    j.storage = [i <= n ? dx[i][k] : t[k] for i in 1:n+1, k in 0:j.degree]
     return nothing
 end
 
 """
-    init_rhs!(j, x, dx)
+    init_rhs!(j, x, dx, t = j.time)
 
 Give the equations their own array so that `dx[i] = x[l]` does not replace
 the expansion used to store the i-th derivative. The equations may use
 `constant_term(dx[i])` before the first assignment. Keep the entries
 already assigned and initialize the others, e.g., when `dx = similar(x)`.
-Return `true` if the coefficients of `dx` still have their original storage.
+Return `true` if the coefficients of `t` and `dx` still have their original storage.
 """
-@noinline function init_rhs!(j::Jet{T}, x, dx) where {T}
+@noinline function init_rhs!(j::Jet{T}, x, dx, t = j.time) where {T}
     storage = T <: Taylor1 && dx isa Vector ? j.storage : nothing
-    direct = !isnothing(storage) && size(storage) == (length(dx) + 1, j.degree + 1)
-    if direct
-        # A direct call may supply a time that shares a coefficient with dx.
-        for k in eachindex(j.time.coeffs)
-            direct &= j.time.coeffs[k] === storage[end, k]
-        end
-    end
+    direct = !isnothing(storage) && size(storage, 1) == length(dx) + 1 &&
+        original(storage, length(dx) + 1, t)
+    direct || check_order(j, t)
     @inbounds for i in eachindex(x, dx, j.rhs)
         check_order(j, x[i])
         isassigned(dx, i) || (dx[i] = zero(x[i]))
@@ -290,15 +303,7 @@ Return `true` if the coefficients of `dx` still have their original storage.
         # A direct caller may supply other expansions, or replace one
         # polynomial in dx. Only the original polynomials have already
         # been checked and are known to have independent coefficients.
-        if direct
-            order(a) == j.degree || throw(DimensionMismatch("Inconsistent Taylor orders"))
-            for k in eachindex(a.coeffs)
-                if a.coeffs[k] !== storage[i, k]
-                    direct = false
-                    break
-                end
-            end
-        end
+        direct = direct && original(storage, i, a)
         direct || check_order(j, a)
         j.rhs[i] = a
     end
@@ -326,6 +331,7 @@ one order at a time. At order `k` the temporary expansions in `j` already
 contain the coefficients of orders `0` through `k-1`.
 """
 function coefficients!(f::F, t, x, params::P, j) where {F,P}
+    check_order(j, t)
     reset!(j, t)
     check_order(j, x)
     count = (0, 0, 0)
@@ -343,7 +349,8 @@ end
 function coefficients!(f::F, t, x, dx, params::P, j::Jet{T}) where {F,P,T}
     local rhs
     reset!(j, t)
-    storage = init_rhs!(j, x, dx) ? j.storage : nothing
+    j.direct = init_rhs!(j, x, dx, t)
+    storage = j.direct ? j.storage : nothing
     indices = eachindex(x, dx, j.rhs)
     iszero(j.degree) && return nothing
     count = (0, 0, 0)

@@ -1049,14 +1049,6 @@ end
     x0 = [0.25 + Taylor1(4), 0.5 - Taylor1(4)]
     check_coefficients(time_argument!, x0[1:1], nothing, 8; t0 = 0.0)
 
-    # The fixed indices of oscillator! give a tuple of derivatives.
-    (; t, x, dx, rv) = TI.init_expansions(0.0, x0, 8, oscillator!)
-    t.coeffs[2] = dx[1][0]
-    TI.TaylorSeries.identity!(t[1], one(x0[1]))
-    TI.jetcoeffs!(Val(oscillator!), t, x, dx, nothing, rv)
-    @test dx[2][1] == 1 - x0[2]
-    @test x[2][2] == (1 - x0[2]) / 2
-
     for cache in (
         TI.init_expansions(0.0, x0, 8, time_derivative!, 1),
         TI.init_cache(TI.NonDenseOutput(), 0.0, x0, 10, 8, time_derivative!, 1),
@@ -1080,6 +1072,34 @@ end
         TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)
         @test x[2][2] == 0.5
         @test dx[2][1] == 1.0
+    end
+end
+
+@testset "Time expansion for tuples of derivatives" begin
+    q0 = [0.25 + Taylor1(4), 0.5 - Taylor1(4)]
+    for cache in (
+        TI.init_expansions(0.0, q0, 8, oscillator!),
+        TI.init_cache(TI.NonDenseOutput(), 0.0, q0, 10, 8, oscillator!),
+        TI.init_cache(TI.TimeRangeOutput(0.0:0.1:0.5), q0, 10, 8, oscillator!),
+    )
+        (; t, x, dx, rv) = cache
+        TI.jetcoeffs!(Val(oscillator!), t, x, dx, nothing, rv)
+        @test rv.time === t
+        saved = t[1]
+        t.coeffs[2] = dx[1][0]
+        TI.TaylorSeries.identity!(t[1], one(q0[1]))
+        TI.jetcoeffs!(Val(oscillator!), t, x, dx, nothing, rv)
+        @test rv.time !== t
+        @test dx[2][1] == 1 - q0[2]
+        @test x[2][2] == (1 - q0[2]) / 2
+
+        # Restoring the original polynomial also restores independent storage.
+        t.coeffs[2] = saved
+        t[1][0] = 2.0
+        TI.jetcoeffs!(Val(oscillator!), t, x, dx, nothing, rv)
+        @test rv.time === t
+        @test dx[2][1] == 2 - q0[2]
+        @test x[2][2] == (2 - q0[2]) / 2
     end
 end
 

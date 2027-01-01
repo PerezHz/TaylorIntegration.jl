@@ -298,7 +298,7 @@ for use in `jetcoeffs!(Val(f!), t, x, dx, params, rv)`.
 function init_expansions(t0, q0::Vector, order::Int, f!::F, params = nothing) where {F}
     t, x, dx = init_expansions(t0, q0, order)
     rv = _allocate_jetcoeffs!(Val(f!), t, x, dx, params)
-    TaylorizeIR.save_derivatives!(rv, dx)
+    TaylorizeIR.save_derivatives!(rv, t, dx)
     return (; t, x, dx, rv)
 end
 
@@ -410,7 +410,7 @@ function init_cache(
     t, x, dx = init_expansions(t0, q0, order)
     # Determine if specialized jetcoeffs! method exists
     parse_eqs, rv = _determine_parsing!(parse_eqs, f!, t, x, dx, params)
-    TaylorizeIR.save_derivatives!(rv, dx)
+    TaylorizeIR.save_derivatives!(rv, t, dx)
     # Initialize cache
     dof = length(q0)
     return VectorCache(
@@ -441,7 +441,7 @@ function init_cache(
     t, x, dx = init_expansions(t0, q0, order)
     # Determine if specialized jetcoeffs! method exists
     parse_eqs, rv = _determine_parsing!(parse_eqs, f!, t, x, dx, params)
-    TaylorizeIR.save_derivatives!(rv, dx)
+    TaylorizeIR.save_derivatives!(rv, t, dx)
     # Initialize cache
     nn = length(trange)
     dof = length(q0)
