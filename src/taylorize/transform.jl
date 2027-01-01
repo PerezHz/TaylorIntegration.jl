@@ -258,7 +258,10 @@ end
             end
         end
         result = expansion_result(ir, types)
-        isnothing(result) || return result
+        if !isnothing(result) && !result.literal
+            return :(by_order(methodinstance, args[1], args[2], args[3],
+                $(result.coefficients), $(result.constants), args[4:end]...))
+        end
     end
     f = first(IRTools.arguments(ir))
     inputs = IRTools.arguments(ir)[2:end]
@@ -380,8 +383,15 @@ end
                 operands[1] === GlobalRef(meta.method.module, meta.method.name))
         call = direct ? Expr(:call, IRTools.self, k, n, operands...) :
             Expr(:call, apply, IRTools.self, k, n, operands...)
-        if v in needed
-            call = Expr(:call, complete_argument, IRTools.self, k, n, operands...)
+        if haskey(needed, v)
+            all_orders = false
+            for (ref, nargs) in needed[v]
+                want = insert!(ir, v, Expr(:call, needs_complete, IRTools.self,
+                    QuoteNode(ref.mod), QuoteNode(ref.name), nargs))
+                all_orders = all_orders === false ? want :
+                    insert!(ir, v, Expr(:call, |, all_orders, want))
+            end
+            call = Expr(:call, complete_argument, IRTools.self, k, n, all_orders, operands...)
         elseif save && haskey(saved, v)
             call = Expr(:call, GlobalRef(@__MODULE__, :derivative), IRTools.self, k, n,
                 saved[v]..., operands...)

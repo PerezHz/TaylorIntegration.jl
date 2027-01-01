@@ -1,5 +1,18 @@
 # This file is part of the TaylorIntegration.jl package; MIT licensed
 
+# Compare functions themselves, including those imported from another module.
+function binding(x)
+    x isa GlobalRef && isdefined(x.mod, x.name) && isconst(x.mod, x.name) || return missing
+    return getfield(x.mod, x.name)
+end
+
+# Operations for which the coefficient of the current order suffices.
+function arithmetic(f)
+    return f isa Function && parentmodule(f) === Base &&
+        (f === Base.literal_pow || haskey(TS._dict_binary_ops, nameof(f)) ||
+            haskey(TS._dict_unary_ops, nameof(f)))
+end
+
 # Later assignments can complete a temporary array. Keep the choice made
 # at the call site at order zero so the same temporary expansions are used
 # at every order of the step.
@@ -10,62 +23,76 @@
 end
 
 """
-    complete_argument(j, k, n, f, args...)
+    complete_argument(j, k, n, needed, f, args...)
 
-An argument of another function may be needed at all orders, for
-example when differentiating a function of time. Keep the ordinary
-recursion if a dependent variable enters the calculation.
+Compute the complete expansion of an argument only if another function
+needs its higher coefficients at order zero. For example, in
+`g(sin(t))` a derivative needs the following coefficient of `sin(t)`,
+whereas a negation only uses the coefficient of the current order.
 """
-@inline function complete_argument(j::Jet{T}, k, n, f::F, args...) where {T,F}
-    if any(a -> a isa Taylor1{T}, args) &&
-            all(a -> a isa Union{Taylor1{T},Real,typeof(^),Val}, args) &&
-            Base.promote_op(f, map(typeof, args)...) === Taylor1{T} &&
-            complete_at_zero(j, k, args)
-        return at_order_zero(f, j, k, n, Taylor1, args...)
+@inline function complete_argument(
+    j::Jet{T}, k, n, needed, f::F, args::Vararg{Any,N},
+) where {T,F,N}
+    if needed
+        if f isa Function && parentmodule(f) !== Base
+            if !needs_complete(f) && order_zero_call(f, args...).literal
+                return by_order(j, k, n, f, false, true, args...)
+            end
+        elseif any(a -> a isa Taylor1{T}, args) &&
+                all(a -> a isa Union{Taylor1{T},Real,typeof(^),Val}, args) &&
+                Base.promote_op(f, map(typeof, args)...) === Taylor1{T} &&
+                complete_at_zero(j, k, args)
+            return at_order_zero(f, j, k, n, Taylor1, args...)
+        end
     end
-    a, m = apply(j, k, n, f, args...)
-    return a, m
+    return apply(j, k, n, f, args...)
 end
 
-# The usual recursion for a time shift already gives all the
-# coefficients at order zero and does not allocate a new expansion.
-@inline complete_argument(j::Jet, k, n, f::Union{typeof(+),typeof(-)}, a::Taylor1, b::Real) =
+# A time shift already gives all the coefficients at order zero.
+@inline complete_argument(j::Jet, k, n, needed, f::Union{typeof(+),typeof(-)}, a::Taylor1, b::Real) =
     apply(j, k, n, f, a, b)
 
 """
     complete_arguments(ir)
 
-Find the arithmetic operations used to form the arguments of a call.
-Do this before replacing calls in the equations. In particular, a
-product such as sin(t) * x[1] needs only one coefficient at a time.
+Follow the arguments of calls in the equations through arithmetic
+operations and indexing. Keep all the functions using a given result
+so that a temporary shared by two calls is evaluated only once.
 """
 function complete_arguments(ir)
-    pending = Variable[]
+    function helper(op)
+        op[1] isa GlobalRef || return false
+        f = binding(op[1])
+        return ismissing(f) ||
+            (f isa Function && !(parentmodule(f) in (Base, Core, TS, TI, Threads)))
+    end
+    pending = Tuple{Variable,GlobalRef,Int}[]
     for (_, st) in ir
         IRTools.isexpr(st.expr, :call) || continue
         op = st.expr.args
-        op[1] isa GlobalRef || continue
-        f = binding(op[1])
-        f isa Function || ismissing(f) || continue
-        f isa Function && parentmodule(f) in (Base, Core, TS, TI, Threads) && continue
+        helper(op) || continue
         for arg in @view op[2:end]
-            arg isa Variable && push!(pending, arg)
+            arg isa Variable && push!(pending, (arg, op[1], length(op) - 1))
         end
     end
-    needed = Set{Variable}()
+    needed = Dict{Variable,Set{Tuple{GlobalRef,Int}}}()
     while !isempty(pending)
-        v = pop!(pending)
-        (v in needed || !haskey(ir, v)) && continue
+        v, caller, nargs = pop!(pending)
+        haskey(ir, v) || continue
         ex = ir[v].expr
         IRTools.isexpr(ex, :call) || continue
         op = ex.args
         f = binding(op[1])
-        f isa Function && parentmodule(f) === Base || continue
-        f === Base.literal_pow || haskey(TS._dict_binary_ops, nameof(f)) ||
-            haskey(TS._dict_unary_ops, nameof(f)) || continue
-        push!(needed, v)
+        if f === getindex && length(op) >= 2 && op[2] isa Variable
+            push!(pending, (op[2], caller, nargs))
+            continue
+        end
+        arithmetic(f) || helper(op) || continue
+        calls = get!(Set{Tuple{GlobalRef,Int}}, needed, v)
+        (caller, nargs) in calls && continue
+        push!(calls, (caller, nargs))
         for arg in @view op[2:end]
-            arg isa Variable && push!(pending, arg)
+            arg isa Variable && push!(pending, (arg, caller, nargs))
         end
     end
     return needed
@@ -78,14 +105,32 @@ Save an array of Taylor expansions or the result of an operation on
 the coefficients. The same method can be called with the time or with
 a dependent variable. In the latter case use the usual recursion.
 """
-@inline function by_order(j::Jet{T}, k, n, f::F, coefficients, constants, args...) where {T,F}
+@inline function by_order(
+    j::Jet{T}, k, n, f::F, coefficients, constants, args::Vararg{Any,N},
+) where {T,F,N}
     R = Base.promote_op(f, map(typeof, args)...)
-    if constants && (R === Matrix{Taylor1{T}} || R === Vector{Taylor1{T}} ||
-            (coefficients && R === Taylor1{T}))
-        if (coefficients || !any(a -> a isa R, args)) && complete_at_zero(j, k, args)
-            result = at_order_zero(f, j, k, n,
-                R === Taylor1{T} ? Taylor1 : R === Matrix{Taylor1{T}} ? Matrix : Vector, args...)
-            return result[1], result[2]
+    if constants && coefficients && R === Taylor1{T} && complete_at_zero(j, k, args)
+        return at_order_zero(f, j, k, n, Taylor1, args...)
+    elseif constants && (R === Matrix{Taylor1{T}} || R === Vector{Taylor1{T}}) &&
+            !any(a -> a isa R, args)
+        # Keep references to the expansions. A nested call to jetcoeffs!
+        # may update one of them after the array has been constructed.
+        saved = workspace!(j, k, (), Union{Nothing,R})
+        if iszero(k)
+            result = complete(j, args) ? f(args...) : nothing
+            saved[] = result
+            if !isnothing(result)
+                for a in result
+                    check_order(j, a)
+                    push!(j.complete, a => false)
+                end
+            end
+        end
+        result = saved[]
+        if !isnothing(result)
+            # Restore the entries in case of assignments to the array.
+            a, m = j(k, n, copy, result)
+            return a, m
         end
     end
     return j(k, n, by_order, f, args...)
@@ -117,8 +162,9 @@ function expansion_result(ir, types)
     # separate it from the array used in the rest of the equations.
     coefficients = constructor === zero
     cached = constructor === getindex
-    coefficients || cached || any(f -> f === constructor,
-        (hvcat, vcat, hcat, Base.vect, +, -, *, /, Base.materialize)) || return
+    literal = constructor === Base.vect
+    coefficients || cached || literal ||
+        any(f -> f === constructor, (hvcat, vcat, hcat, +, -, *, /, Base.materialize)) || return
     arrays = [a for (a, t) in zip(inputs, types) if t <: Array]
     uses = IRTools.Inner.usecounts(ir)
     globals = Set{GlobalRef}()
@@ -168,6 +214,48 @@ function expansion_result(ir, types)
         constants = :($constants && binding($(QuoteNode(arg))) isa
             Union{Module,Function,Number,Array{<:Real}})
     end
-    return :(by_order(methodinstance, args[1], args[2], args[3],
-        $coefficients, $constants, args[4:end]...))
+    return (; coefficients, literal, constants)
+end
+
+"""
+    order_zero_call(f, args...)
+
+A function containing only arithmetic operations needs one coefficient
+at a time. For a vector such as `[sin(t), cos(t)]`, use all the coefficients
+only when required by a subsequent call.
+"""
+function order_zero_call end
+
+@dynamo function order_zero_call(args...)
+    unknown = :(return (inputs = true, literal = false))
+    first(args) <: Function || return unknown
+    ir = IR(args...)
+    isnothing(ir) && return unknown
+    # The other arguments can be parameters. For a call with several
+    # arguments require a method which accepts them independently of type.
+    generic = length(args) == 2 || Tuple{first(args),Vararg{Any,length(args)-1}} <:
+        ir.meta.method.sig
+    simple = generic && all(ir) do (_, st)
+        ex = st.expr
+        IRTools.isexpr(ex, :call) || return false
+        f = binding(ex.args[1])
+        return arithmetic(f) || f === Base.vect
+    end
+    result = expansion_result(ir, args)
+    literal = !isnothing(result) && result.literal && result.constants
+    return :(return (inputs = $(!simple), literal = $literal))
+end
+
+"""
+    needs_complete(j, mod, name, nargs)
+
+Check for an explicit rule or a function of Taylor expansions that
+needs its arguments at all orders. A branch which is never taken need
+not have defined the function.
+"""
+@inline function needs_complete(j, mod, name, nargs)
+    isdefined(mod, name) || return false
+    f = getfield(mod, name)
+    # Only the type of the expansion enters the choice of method.
+    return needs_complete(f) || order_zero_call(f, ntuple(_ -> j.aux, Val(nargs))...).inputs
 end

@@ -377,6 +377,8 @@ TI.@taylorize function oscillator!(dx, x, p, t)
     return nothing
 end
 
+pair(a) = [a, a]
+
 @taylorize function delayed!(dx, x, p, t)
     rv, delay = p
     u = Taylor1(TI.TaylorSeries.numtype(t), order(t))
@@ -384,10 +386,12 @@ end
     b = [Taylor1(constant_term(dx[i]), order(t)) for i in eachindex(x)]
     before = a[1] + 1
     alias = a[1]
+    # Both entries must see the coefficients computed by jetcoeffs!.
+    saved = pair(a[1])
     TI.jetcoeffs!(Val(oscillator!), t, a, b, nothing, rv)
     y = evaluate(a, u - delay)
-    dx[1] = y[1] + before
-    dx[2] = alias + b[2] + y[2]
+    dx[1] = y[1] + before + saved[1]
+    dx[2] = alias + b[2] + y[2] + saved[2]
     return nothing
 end
 
@@ -720,9 +724,30 @@ fixed_rate(t) = [frequency * t]
 variable_rate(t) = [variable_frequency[] * t]
 global_rate(t) = [global_rates.rates[1] * t]
 
+negate(a) = -a
+scale(a, b) = a * b
+components(a) = [sin(a), cos(a)]
+
+@taylorize function driven!(dx, x, p, t)
+    a = components(t)
+    dx[1] = negate(t * t) + negate(sin(t)) + a[1] * x[1]
+    dx[2] = negate(2 * sin(t)) + scale(cos(t), x[2]) + a[2]
+    return nothing
+end
+
 @taylorize function forced!(dx, x, p, t)
     dx[1] = time_slope(2 * sin(t)) + time_slope(t^2)
     dx[2] = time_slope(rotation(t)[1, 2])
+    return nothing
+end
+
+wrapped_slope(a) = time_slope(a)
+
+@taylorize function time_arguments!(dx, x, p, t)
+    a = sin(t)
+    dx[1] = negate(a) + wrapped_slope(a)
+    dx[2] = time_derivative(t * t) + time_slope(fixed_rate(t)[1])
+    dx[3] = inv(rotation(t))[1, 1]
     return nothing
 end
 
@@ -751,23 +776,39 @@ end
 end
 
 @testset "Functions of the time evaluated at order zero" begin
+    # Ordinary calls use only the current coefficient and do not allocate.
+    check_coefficients(driven!, [1.0, 2.0], nothing, 28; t0 = 0.25)
     args = TI.init_expansions(0.0, [0.0, 0.0], 8)
     rv = TI._allocate_jetcoeffs!(Val(forced!), args..., nothing)
+    system = TI.init_expansions(0.0, zeros(3), 8)
+    shared = TI._allocate_jetcoeffs!(Val(time_arguments!), system..., nothing)
     # Check constants defined in the module of the equations. A constant
     # reference can still hold a different value at each order.
     j = TI.TaylorizeIR.Jet(args[1], args[3])
-    a, n = j(0, 0, fixed_rate, args[1])
-    b, n = j(0, n, variable_rate, args[1])
-    c, _ = j(0, n, global_rate, args[1])
+    a, n = TI.TaylorizeIR.complete_argument(j, 0, 0, true, fixed_rate, args[1])
+    b, n = TI.TaylorizeIR.complete_argument(j, 0, n, true, variable_rate, args[1])
+    c, _ = TI.TaylorizeIR.complete_argument(j, 0, n, true, global_rate, args[1])
     @test TI.TaylorizeIR.complete(j, a)
     @test !TI.TaylorizeIR.complete(j, b)
     @test !TI.TaylorizeIR.complete(j, c)
+    # Replacing an entry must leave the original references for the next order.
+    j = TI.TaylorizeIR.Jet(args[1], args[3])
+    v, _ = TI.TaylorizeIR.complete_argument(j, 0, 0, true, pair, args[1])
+    v[1] = zero(args[1])
+    j.used = 0
+    v, _ = TI.TaylorizeIR.complete_argument(j, 1, 0, true, pair, args[1])
+    @test v[1] === v[2] === args[1]
     for t0 in (0.0, 0.25)
         t, x, dx = TI.init_expansions(t0, [0.0, 0.0], 8)
         TI.jetcoeffs!(Val(forced!), t, x, dx, nothing, rv)
         @test x[1] ≈ 2 * (sin(t) - sin(t0)) + t^2 - t0^2
         @test x[2] ≈ sin(t0) - sin(t)
         @test_throws ArgumentError rv(0, 0, time_slope, x[2])
+        t, x, dx = TI.init_expansions(t0, zeros(3), 8)
+        TI.jetcoeffs!(Val(time_arguments!), t, x, dx, nothing, shared)
+        @test x[1] ≈ cos(t) - cos(t0) + sin(t) - sin(t0)
+        @test x[2] ≈ t^2 - t0^2 + frequency * (t - t0)
+        @test x[3] ≈ sin(t) - sin(t0)
     end
     # Keeping a copy of the result of same_array would lose the assignment.
     check_coefficients(shared_array!, [1.0], nothing, 8)
@@ -796,7 +837,7 @@ function cached_rate!(rates, i, t, ::Taylor1, rv)
 end
 
 @taylorize function cached_growth!(dx, x, p, t)
-    rates = cached_rate!(p.rates, 1, t + 0.5, x[1], p.rv)
+    rates = cached_rate!(p.rates, 1, sin(t + 0.5), x[1], p.rv)
     dx[1] = rates[1] * x[1]
     return nothing
 end
@@ -812,8 +853,8 @@ end
         rate_calls[] = 0
         TI.jetcoeffs!(Val(cached_growth!), t, x, dx, p, rv)
         @test rate_calls[] == 1
-        @test p.rates[1] == t + 0.5
-        @test x[1] ≈ exp((t - t0) * (t + t0 + 1) / 2)
+        @test p.rates[1] == sin(t + 0.5)
+        @test x[1] ≈ exp(cos(t0 + 0.5) - cos(t + 0.5))
         # The dependent variable is not known to all orders.
         @test_throws ArgumentError rv(0, 0, cached_rate!, p.rates, 1, x[1], t, p.rv)
         @test_throws ArgumentError rv(0, 0, cached_rate!, [t], 1, t, x[1], p.rv)

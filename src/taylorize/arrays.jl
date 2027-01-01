@@ -292,6 +292,24 @@ end
     j(k, n, fill, v, dims...)
 
 """
+    (j::Jet)(k, n, Base.vect, a, rest...)
+
+Construct a vector of Taylor expansions in a temporary array. Restore
+the entries at each order. In particular, both entries of `[a, a]`
+refer to the same expansion.
+"""
+@inline function (j::Jet{T})(
+    k, n::Int, ::typeof(Base.vect), a::Taylor1{T}, rest::Vararg{Taylor1{T},N},
+) where {T,N}
+    v = workspace!(j, k, (N + 1,))
+    v[1] = a
+    for i in eachindex(rest)
+        v[i+1] = rest[i]
+    end
+    return (; workspace = v, n)
+end
+
+"""
     (j::Jet)(k, n, copy, a)
     (j::Jet)(k, n, getindex, a, I...)
 

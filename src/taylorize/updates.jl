@@ -1,11 +1,5 @@
 # This file is part of the TaylorIntegration.jl package; MIT licensed
 
-# Compare functions themselves, including those imported from another module.
-function binding(x)
-    x isa GlobalRef && isdefined(x.mod, x.name) && isconst(x.mod, x.name) || return missing
-    return getfield(x.mod, x.name)
-end
-
 # Exclude branches which read other global variables and require that
 # the result is nothing, also when a function has several return statements.
 function returns_nothing(ir)

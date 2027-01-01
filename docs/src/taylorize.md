@@ -320,15 +320,22 @@ end
 
 Here `@taylorize` computes the complete expansion of `2 * sin(t)` and
 evaluates `time_slope` once per step. Replacing `t` by `x[1]` in this
-call would require coefficients which are still unknown.
+call would require coefficients which are still unknown. On the other
+hand, if `f(a) = -a`, the coefficient of order `k` of `f(sin(t))` only
+requires the coefficient of the same order of `sin(t)`. In this case
+`@taylorize` uses the usual recursion.
 
 The macro also recognizes some functions that return a new vector
 or matrix of Taylor expansions, and some in-place evaluations of a
 `TaylorSolution` or computations with auxiliary variables in a
 `RetAlloc`. The result must depend only on the arguments and constants.
-Use independent storage for each result and leave its coefficients
-unchanged for the rest of the step. In a threaded loop each iteration
-must write to a different destination.
+As in Julia, both entries of `[a, a]` refer to the same Taylor expansion.
+For instance, if a call to `jetcoeffs!` computes the coefficients of
+`a`, we can read them from either entry after the call.
+
+For in-place evaluations, use independent storage for each result and
+leave its coefficients unchanged for the rest of the step. In a threaded
+loop each iteration must write to a different destination.
 
 For other functions that compute all the coefficients at order zero
 we can give an explicit rule. For instance, suppose that

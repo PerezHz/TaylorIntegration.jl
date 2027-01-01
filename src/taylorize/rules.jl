@@ -27,6 +27,7 @@ macro order_zero(f, i = nothing)
         R in (:Taylor1, :Vector, :Matrix) ||
             throw(ArgumentError("Expected Taylor1, Vector or Matrix"))
         return quote
+            TaylorizeIR.needs_complete(::typeof($(esc(op)))) = true
             @inline function (j::Jet)(k, n::Int, op::typeof($(esc(op))), args...)
                 return TaylorizeIR.at_order_zero(op, j, k, n, $R, args...)
             end
@@ -56,6 +57,9 @@ at order zero without using temporary expansions or arrays, and do
 nothing at higher orders. By default evaluate `f` at each order.
 """
 order_zero_only(f) = false
+
+# Both forms of @order_zero need their arguments at order zero.
+needs_complete(f) = order_zero_only(f)
 
 """
     is_coefficient(j, a)

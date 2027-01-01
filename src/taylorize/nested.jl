@@ -25,7 +25,7 @@ Save the result of `f(args...)` in temporary expansions at order zero.
 All coefficients of the arguments must be known at that order. For
 an array restore the entries at each order, as in a delayed evaluation.
 """
-function at_order_zero(f::F, j::Jet{T}, k, n, ::Type{Taylor1}, args...) where {F,T}
+function at_order_zero(f::F, j::Jet{T}, k, n, ::Type{Taylor1}, args::Vararg{Any,N}) where {F,T,N}
     c = temporary!(j, k, n+1)
     if iszero(k)
         complete(j, args) || throw(ArgumentError("Expected complete Taylor expansions"))
