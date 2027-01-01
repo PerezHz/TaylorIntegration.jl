@@ -980,6 +980,66 @@ end
     end
 end
 
+@taylorize function four_derivatives!(dx, x, p, t)
+    dx[1] = x[2]
+    dx[2] = t - x[1]
+    dx[3] = x[4]
+    dx[4] = -x[3]
+    return nothing
+end
+
+@taylorize function five_derivatives!(dx, x, p, t)
+    dx[1] = x[2]
+    dx[2] = t - x[1]
+    dx[3] = x[4]
+    dx[4] = -x[3]
+    dx[5] = x[1] + x[3]
+    return nothing
+end
+
+@testset "Fixed indices of the derivatives" begin
+    u = only(variables(JetSpace(order = 2, variables = [:u])))
+    for a in (0.25, 0.25 + Taylor1(4), 0.25 + Taylor1(31), 0.25 + u)
+        x0 = [a, 2a, 3a, 4a, 5a, 6a]
+        for (f, n) in ((four_derivatives!, 4), (five_derivatives!, 5))
+            check_coefficients(f, x0[1:n], nothing, 8; t0 = 0.0)
+            (; t, x, dx, rv) = TI.init_expansions(0.0, x0, 8, f)
+            rhs, _ = TI.TaylorizeIR.initial_order!(rv, f, x, nothing, t)
+            if a isa Taylor1
+                @test isempty(rv.tmp)
+                D = TI.TaylorizeIR.Derivative{typeof(a)}
+                if n == 4
+                    @test rhs isa Tuple{eltype(x),D,eltype(x),D}
+                else
+                    @test rhs isa Vector{D}
+                end
+            elseif n == 4
+                @test rhs isa NTuple{4,eltype(x)}
+            else
+                @test rhs === rv.rhs
+            end
+
+            # The number of assignments can be smaller than the number
+            # of dependent variables. Keep the unassigned derivative.
+            dx[6][0] = 3a
+            TI.jetcoeffs!(Val(f), t, x, dx, nothing, rv)
+            @test x[2][2] == (1 - x0[2]) / 2
+            @test x[n][1] == (n == 4 ? -x0[3] : x0[1] + x0[3])
+            @test x[6][1] == dx[6][0] == 3a
+
+            # Copying the time back to an unassigned entry must not
+            # undo the assignment to the first derivative.
+            if t isa eltype(dx)
+                dx[1] = dx[6] = t
+                TI.jetcoeffs!(Val(f), t, x, dx, nothing, rv)
+                @test x[6][2] == 0.5
+                @test dx[1][0] == x0[2]
+                @test dx[2][1] == 1 - x0[2]
+            end
+        end
+    end
+end
+
 @taylorize function combinations!(dx, x, indices, t)
     for i in indices
         dx[i] = x[1] + x[i]
@@ -1045,9 +1105,36 @@ end
     return nothing
 end
 
+@taylorize function time_differences!(dx, x, p, t)
+    dx[1] = x[2] - t
+    dx[2] = t + x[1]
+    return nothing
+end
+
 @testset "Taylor expansions for jetcoeffs!" begin
     x0 = [0.25 + Taylor1(4), 0.5 - Taylor1(4)]
     check_coefficients(time_argument!, x0[1:1], nothing, 8; t0 = 0.0)
+
+    # Both operands can be the time. The first assignment may change
+    # a coefficient of t needed to compute the second derivative.
+    rv = check_coefficients(time_differences!, x0, nothing, 8; t0 = 0.0)
+    @test isempty(rv.tmp)
+    t, x, dx = TI.init_expansions(0.0, x0, 8)
+    t[1][2] = 0.5
+    saved = deepcopy(t[1])
+    dx[1].coeffs[1] = t[1]
+    TI.jetcoeffs!(Val(time_differences!), t, x, dx, nothing, rv)
+    @test dx[1][1] == x0[1] - saved
+    @test dx[2][1] == saved + x0[2]
+    @test x[2][2] == dx[2][1] / 2
+
+    # Assigning the time to dx[2] must restore its original coefficient.
+    (; t, x, dx, rv) = TI.init_expansions(0.0, x0, 8, time_derivative!, 1)
+    dx[1].coeffs[1] = t[1]
+    dx[2] = t
+    TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)
+    @test dx[2][1] == 1.0
+    @test x[2][2] == 0.5
 
     for cache in (
         TI.init_expansions(0.0, x0, 8, time_derivative!, 1),
@@ -1104,6 +1191,18 @@ end
     TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)
     @test dx[2][1] == 1.0
     @test x[2][2] == 0.5
+
+    # The second derivative is assigned the time, even when both
+    # derivatives share the expansion of t.
+    for u in (0.0, Taylor1(4))
+        (; t, x, dx, rv) = TI.init_expansions(0.0, q0 .+ u, 8, time_derivative!, 1)
+        dx[1] = dx[2] = t
+        TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)
+        @test x[1][1] == -(q0[1] + u)
+        @test x[2][2] == 0.5
+        @test iszero(dx[2][0])
+        @test dx[2][1] == 1.0
+    end
 
     # Save the second derivative last, even if the orders differ.
     for u in (Taylor1(4), only(variables(JetSpace(order = 2, variables = [:u]))))

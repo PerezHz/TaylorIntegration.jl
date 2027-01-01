@@ -201,8 +201,9 @@ include("threads.jl")
 Evaluate the equations of motion at order `k`, starting with `n` temporary
 Taylor expansions already in use. Return the derivatives and the updated
 value of `n`. For a system with fixed indices the derivatives can be
-returned as a tuple. In a loop the result may contain the operands
-of sums and differences. Other derivatives are then available in `j.rhs`.
+returned as a tuple. For Taylor1 coefficients save the operands of sums
+and differences in the tuple or, for loops and larger systems, in an
+auxiliary vector. In the latter case the other derivatives are in `j.rhs`.
 """
 # Pass both k and n as arguments so that Julia need not infer the equations
 # again for their initial values. Inlining still allows Julia to combine
@@ -300,7 +301,12 @@ Return `true` if the derivatives can be saved at each order.
         check_order(j, x[i])
         isassigned(dx, i) || (dx[i] = zero(x[i]))
         a = dx[i]
-        shared |= a === t
+        if a === t
+            # An earlier derivative may share just one coefficient of t.
+            # Distinguish assigning t from leaving this entry unchanged.
+            i != firstindex(dx) && j.time === t && (j.time = Taylor1(t.coeffs, j.degree))
+            shared = true
+        end
         # A direct caller may supply other expansions, or replace one
         # polynomial in dx. Only the original polynomials have already
         # been checked and are known to have independent coefficients.
@@ -351,6 +357,7 @@ function coefficients!(f::F, t, x, dx, params::P, j::Jet{T}) where {F,P,T}
     local rhs
     reset!(j, t)
     direct = init_rhs!(j, x, dx, t)
+    t = j.time
     storage = direct ? j.storage : nothing
     indices = eachindex(x, dx, j.rhs)
     iszero(j.degree) && return nothing
@@ -372,17 +379,10 @@ function coefficients!(f::F, t, x, dx, params::P, j::Jet{T}) where {F,P,T}
             @inbounds for i in length(rhs)+1:length(dx)
                 TI.solcoeff!(x[i], dx[i], k + 1)
             end
-            # Save the derivatives at each order only when their coefficients
-            # are independent. Otherwise copy them after the last order.
-            if direct
-                @inbounds for i in eachindex(rhs)
-                    check_order(j, rhs[i], k)
-                    TI.solcoeff!(x[i], rhs[i], k + 1, dx[i])
-                end
-                continue
-            end
+            solution!(j, x, dx, rhs, k, direct)
+            continue
         end
-        @inbounds for i in (rhs isa Tuple ? eachindex(rhs) : indices)
+        @inbounds for i in indices
             check_order(j, rhs[i], k)
             TI.solcoeff!(x[i], rhs[i], k + 1)
         end
@@ -393,6 +393,33 @@ function coefficients!(f::F, t, x, dx, params::P, j::Jet{T}) where {F,P,T}
         return copy_derivatives!(j, dx, j.rhs, rhs)
     end
     return copy_derivatives!(j, dx, rhs, nothing)
+end
+
+"""
+    solution!(j, x, dx, rhs::Tuple, k, direct)
+
+Compute the coefficients of order `k+1` of the solution for the derivatives
+in `rhs`. Save their coefficients of order `k` in `dx` if `direct` is true.
+"""
+@inline function solution!(j, x, dx, rhs::Tuple, k, direct)
+    ntuple(Val(length(rhs))) do i
+        @inline
+        @inbounds begin
+            a = rhs[i]
+            if a isa Derivative
+                deriv = direct ? dx[i].coeffs[k+1].coeffs : nothing
+                coefficient!(x[i].coeffs[k+2].coeffs, j, a, k, k+1, deriv)
+            else
+                check_order(j, a, k)
+                if direct
+                    TI.solcoeff!(x[i], a, k + 1, dx[i])
+                else
+                    TI.solcoeff!(x[i], a, k + 1)
+                end
+            end
+        end
+    end
+    return nothing
 end
 
 """
@@ -424,37 +451,69 @@ Copy the derivatives after computing all the coefficients of the solution.
 Keep the order of the assignments when entries of `dx` share coefficients.
 """
 @noinline function copy_derivatives!(j, dx, rhs, buf)
-    # For dx[i] = t, an earlier assignment to dx may change a coefficient
-    # of t. The auxiliary expansion is available after the last order.
-    if any(a -> a === j.time, rhs)
+    # An earlier assignment to dx may change the time, even when it
+    # occurs in a sum or difference. The last order no longer needs aux.
+    if any(a -> uses_time(j, a), rhs) || (!isnothing(buf) && any(a -> uses_time(j, a), buf))
         TS.identity!(j.aux, j.time)
     end
-    # Only the coefficients of orders 0 through degree-1 have been computed.
-    for i in (rhs isa Tuple ? eachindex(rhs) : eachindex(dx, rhs))
-        value = rhs[i] === j.time ? j.aux : rhs[i]
-        # Taylor polynomials have their own coefficient arrays.
-        # Keep these independent of the state and temporary expansions.
-        if !isnothing(buf) && buf[i].op !== identity
-            d = buf[i]
-            @inbounds for k in 0:j.degree-1
-                coefficient!(dx[i].coeffs[k+1].coeffs, j, d, k)
-            end
-        elseif value[0] isa Taylor1 && TS.numtype(j.aux[0]) <: TS.NumberNotSeries
-            # For Taylor1 coefficients we can copy the numerical entries directly.
-            a, b = dx[i].coeffs, value.coeffs
-            @inbounds for k in 1:j.degree
-                dest, src = a[k].coeffs, b[k].coeffs
-                for l in eachindex(dest, src)
-                    dest[l] = src[l]
-                end
-            end
-        elseif value[0] isa TS.AbstractSeries
-            for k in 0:j.degree-1
-                TS.identity!(dx[i], value, k)
-            end
-        else
-            copyto!(dx[i].coeffs, 1, value.coeffs, 1, j.degree)
+    if rhs isa Tuple
+        ntuple(Val(length(rhs))) do i
+            @inline
+            @inbounds copy_derivative!(j, dx[i], rhs[i])
         end
+    else
+        for i in eachindex(dx, rhs)
+            if !isnothing(buf) && buf[i].op !== identity
+                copy_derivative!(j, dx[i], buf[i])
+            else
+                copy_derivative!(j, dx[i], rhs[i])
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    uses_time(j, a)
+
+Return `true` if the derivative `a` is the time or has the time as an operand.
+"""
+@inline uses_time(j, a) = a === j.time
+@inline uses_time(j, d::Derivative) = d.a === j.time || d.b === j.time
+
+"""
+    copy_derivative!(j, dx, a)
+
+Copy the coefficients of orders `0` through `degree-1` of the derivative
+`a` to `dx`, using the saved operands when available.
+"""
+@inline function copy_derivative!(j, dx, d::Derivative)
+    @inbounds for k in 0:j.degree-1
+        coefficient!(dx.coeffs[k+1].coeffs, j, d, k; time = j.aux)
+    end
+    return nothing
+end
+
+@inline function copy_derivative!(j, dx, rhs)
+    # An unassigned entry still refers to dx. Copying the saved time
+    # here could undo an assignment to a shared derivative.
+    rhs === dx && return nothing
+    value = rhs === j.time ? j.aux : rhs
+    if value[0] isa Taylor1 && TS.numtype(j.aux[0]) <: TS.NumberNotSeries
+        # For Taylor1 coefficients we can copy the numerical entries directly.
+        a, b = dx.coeffs, value.coeffs
+        @inbounds for k in 1:j.degree
+            dest, src = a[k].coeffs, b[k].coeffs
+            for l in eachindex(dest, src)
+                dest[l] = src[l]
+            end
+        end
+    elseif value[0] isa TS.AbstractSeries
+        for k in 0:j.degree-1
+            TS.identity!(dx, value, k)
+        end
+    else
+        copyto!(dx.coeffs, 1, value.coeffs, 1, j.degree)
     end
     return nothing
 end

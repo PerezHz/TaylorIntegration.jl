@@ -72,7 +72,7 @@ end
     Derivative(op, a, b)
     Derivative(j)
 
-Save the operands of a sum or difference of dependent variables.
+Save the operands of a sum or difference of dependent variables or time.
 For a unary operation use `j.aux` as the second operand. In all other
 assignments `Derivative(j)` indicates that the derivative is in `j.rhs`.
 """
@@ -83,6 +83,9 @@ struct Derivative{T}
 end
 
 Derivative(j::Jet) = Derivative(identity, j.aux, j.aux)
+
+# Keep the operands in the tuple instead of forming a temporary expansion.
+@inline expansion!(j::Jet, k, n, d::Derivative) = (d, n)
 
 """
     derivatives!(j, k)
@@ -96,13 +99,17 @@ end
 """
     derivative(j, k, n, i, l, f, a, b = j.aux)
 
-For `a = x[i]` and `b = x[l]` save the operands of `f(a, b)` only when
-indexing the vector returns the expansions themselves. Another method
-of `getindex` may return a copy at each order.
+Save the operands of `f(a, b)` when they are the time or entries of the
+vector of dependent variables. Check the indices `i` and `l` since another
+method of `getindex` may return a copy at each order.
 """
 @inline derivative(j, k, n, i, l, f::F, args...) where {F} = apply(j, k, n, f, args...)
-@inline derivative(j, k, n, i::Int, l::Int, f::Union{typeof(+),typeof(-)}, a, b = j.aux) =
-    (Derivative(f, a, b), n)
+@inline function derivative(
+    j::Jet{T}, k, n, i::Int, l::Int, f::Union{typeof(+),typeof(-)},
+    a::Taylor1{T}, b::Taylor1{T} = j.aux,
+) where {T}
+    return Derivative(f, a, b), n
+end
 
 """
     assign_derivative!(j, k, n, a, v, i)
@@ -129,15 +136,20 @@ end
 end
 
 """
-    coefficient!(dest, j, d, k, divisor = nothing, deriv = nothing)
+    coefficient!(dest, j, d, k, divisor = nothing, deriv = nothing; time = j.time)
 
 Compute the coefficient of order `k` of the derivative `d` in `dest`.
 Divide by `k+1` when computing the solution. If `deriv` is supplied,
-save the coefficient of the derivative in the same loop.
+save the coefficient of the derivative in the same loop. Use the saved
+expansion of the time when copying derivatives with shared coefficients.
 """
-@inline function coefficient!(dest, j, d::Derivative, k, divisor = nothing, deriv = nothing)
-    a = @inbounds d.a.coeffs[k+1].coeffs
-    b = d.b === j.aux ? nothing : (@inbounds d.b.coeffs[k+1].coeffs)
+@inline function coefficient!(
+    dest, j, d::Derivative, k, divisor = nothing, deriv = nothing; time = j.time,
+)
+    x = d.a === j.time ? time : d.a
+    y = d.b === j.time ? time : d.b
+    a = @inbounds x.coeffs[k+1].coeffs
+    b = d.b === j.aux ? nothing : (@inbounds y.coeffs[k+1].coeffs)
     # Select the operation once for all the coefficients in the perturbation.
     return d.op === (+) ? coefficient!(+, dest, a, b, divisor, deriv) :
         coefficient!(-, dest, a, b, divisor, deriv)
@@ -181,8 +193,6 @@ end
         return :(throw(ArgumentError($msg)))
     end
     ir = IR(meta)
-    loop = derivatives && length(IRTools.blocks(ir)) != 1
-    loop && !(j <: Jet{<:Taylor1} && args[5] <: Vector) && return :(return nothing)
     f = first(IRTools.arguments(ir))
     inputs = IRTools.arguments(ir)[2:end]
     # Turn f(args...) into (value, n) = apply(j, k, n, f, args...). A local
@@ -193,21 +203,30 @@ end
     k = IRTools.argument!(ir; at=1)
     pushfirst!(ir, Expr(:(=), n, start))
 
+    # Expanding the updates for many derivatives increases compilation time.
+    # In loops and larger systems use a vector to save the operands.
+    uses = IRTools.Inner.usecounts(ir)
+    buffered = derivatives && (length(IRTools.blocks(ir)) != 1 || get(uses, inputs[1], 0) > 4)
+    save = derivatives && j <: Jet{<:Taylor1} && args[5] <: Vector && length(inputs) >= 2
+    buffered && !save && return :(return nothing)
     # Look for v = f(x, y) immediately followed by a[i] = v. Count uses
     # of a other than reading its elements. Passing a to a helper or
     # assigning at a second site prevents the use of a[i] as a destination.
-    uses = IRTools.Inner.usecounts(ir)
-    if loop
+    if save
         entries = Dict{Variable,Union{Int,Variable}}()
         saved = Dict{Variable,NTuple{2,Union{Int,Variable}}}()
+        # The time has no index. For variable arguments the last input
+        # is a tuple and need not be the expansion of the time.
+        length(inputs) == 4 && !meta.method.isva && (entries[inputs[end]] = 0)
         writes = 0
     end
     array_uses = copy(uses)
     fields = Dict{Variable,QuoteNode}()
     targets = Dict{Variable,Tuple{Variable,Union{Int,Variable},Variable}}()
     for block in IRTools.blocks(ir)
-        rhs = nothing
+        previous = nothing
         for (v, st) in block
+            rhs, previous = previous, v
             if IRTools.isexpr(st.expr, :new)
                 capture_types!(ir, st.expr, args, uses)
             elseif IRTools.isexpr(st.expr, :call)
@@ -218,11 +237,16 @@ end
                     fields[v] = op[3]
                 elseif op[1] === GlobalRef(Base, :getindex) && length(op) == 3 && op[2] isa Variable
                     array_uses[op[2]] -= 1
-                    if loop && op[2] === inputs[2] && op[3] isa Union{Int,Variable}
+                    if save && op[2] === inputs[2] && op[3] isa Union{Int,Variable}
                         entries[v] = op[3]
                     end
-                elseif loop && op[1] === GlobalRef(Base, :setindex!) && length(op) == 4 &&
-                        op[2] === inputs[1] && !haskey(uses, v)
+                elseif op[1] === GlobalRef(Base, :setindex!) && length(op) == 4 &&
+                        op[2] isa Variable && !haskey(uses, v)
+                    if rhs !== nothing && op[3] === rhs && op[4] isa Union{Int,Variable} &&
+                            op[4] !== rhs
+                        targets[rhs] = (op[2], op[4], v)
+                    end
+                    save && op[2] === inputs[1] || continue
                     # In dx[n+i] = -x[i] the index n+i may be computed
                     # after the negation. Follow the single use of the result.
                     writes += 1
@@ -239,19 +263,14 @@ end
                             end
                         end
                     end
-                elseif op[1] === GlobalRef(Base, :setindex!) && length(op) == 4 &&
-                        op[2] isa Variable && rhs !== nothing && op[3] === rhs &&
-                        op[4] isa Union{Int,Variable} && op[4] !== rhs && !haskey(uses, v)
-                    targets[rhs] = (op[2], op[4], v)
                 end
             end
-            rhs = v
         end
     end
     if derivatives
         # Exclude reading dx or passing it to another function.
         dx = first(inputs)
-        if loop
+        if buffered
             !isempty(saved) && writes == get(uses, dx, 0) || return :(return nothing)
             buf = pushfirst!(ir, Expr(:call, GlobalRef(@__MODULE__, :derivatives!), IRTools.self, k))
         else
@@ -274,7 +293,7 @@ end
         # can capture a parameter of a union type. Passing it through j
         # to determine its type can allocate at every order.
         operands[1] === capture_type && continue
-        loop && v === buf && continue
+        buffered && v === buf && continue
         if operands[1] isa GlobalRef && operands[1].mod === Core &&
                 operands[1].name in (:apply_type, :typeof, :_typeof_captured_variable, :ifelse)
             continue
@@ -293,10 +312,10 @@ end
                 operands[1] === GlobalRef(meta.method.module, meta.method.name))
         call = direct ? Expr(:call, IRTools.self, k, n, operands...) :
             Expr(:call, apply, IRTools.self, k, n, operands...)
-        if loop && haskey(saved, v)
+        if save && haskey(saved, v)
             call = Expr(:call, GlobalRef(@__MODULE__, :derivative), IRTools.self, k, n,
                 saved[v]..., operands...)
-        elseif loop && operands[1] === GlobalRef(Base, :setindex!) && operands[2] === dx
+        elseif buffered && operands[1] === GlobalRef(Base, :setindex!) && operands[2] === dx
             call = Expr(:call, GlobalRef(@__MODULE__, :assign_derivative!), IRTools.self, k, n,
                 buf, operands[3:end]...)
         elseif derivatives && operands[1] === GlobalRef(Base, :setindex!) && operands[2] === dx
@@ -347,7 +366,7 @@ end
     for b in IRTools.blocks(ir), br in IRTools.branches(b)
         IRTools.isreturn(br) || continue
         value = br.args[1]
-        if loop
+        if buffered
             value = buf
         elseif derivatives
             value = push!(b, Expr(:call, Core.tuple, (outputs[i] for i in 1:length(outputs))...))
