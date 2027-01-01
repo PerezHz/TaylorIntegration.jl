@@ -288,6 +288,20 @@ function init_expansions(t0::T, q0::Vector{U}, order::Int) where {T,U}
     return t, x, dx
 end
 
+"""
+    init_expansions(t0, q0, order, f!, params[=nothing])
+
+Initialize the Taylor expansions and the auxiliary arrays for the
+specialized method of [`jetcoeffs!`](@ref). Return `(; t, x, dx, rv)`
+for use in `jetcoeffs!(Val(f!), t, x, dx, params, rv)`.
+"""
+function init_expansions(t0, q0::Vector, order::Int, f!::F, params = nothing) where {F}
+    t, x, dx = init_expansions(t0, q0, order)
+    rv = _allocate_jetcoeffs!(Val(f!), t, x, dx, params)
+    TaylorizeIR.save_derivatives!(rv, dx)
+    return (; t, x, dx, rv)
+end
+
 function init_expansions!(x::Vector{Taylor1{U}}, dx::Vector{Taylor1{U}},
         q0::Vector{U}, order::Int) where {U}
     for ind in eachindex(x)
@@ -396,6 +410,7 @@ function init_cache(
     t, x, dx = init_expansions(t0, q0, order)
     # Determine if specialized jetcoeffs! method exists
     parse_eqs, rv = _determine_parsing!(parse_eqs, f!, t, x, dx, params)
+    TaylorizeIR.save_derivatives!(rv, dx)
     # Initialize cache
     dof = length(q0)
     return VectorCache(
@@ -426,6 +441,7 @@ function init_cache(
     t, x, dx = init_expansions(t0, q0, order)
     # Determine if specialized jetcoeffs! method exists
     parse_eqs, rv = _determine_parsing!(parse_eqs, f!, t, x, dx, params)
+    TaylorizeIR.save_derivatives!(rv, dx)
     # Initialize cache
     nn = length(trange)
     dof = length(q0)

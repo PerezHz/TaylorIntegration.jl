@@ -191,6 +191,18 @@ ref = taylorinteg(pendula!, x0, 0.0, 10.0, 25, 1e-18, n; parse_eqs = false)
 maximum(abs.(sol.x .- ref.x))
 ```
 
+To compute the Taylor coefficients at the initial time, we can call the
+specialized method of `jetcoeffs!` directly. For a system of ODEs,
+`init_expansions` initializes the Taylor expansions of the time, the
+dependent variables and their derivatives, and the auxiliary arrays.
+
+```@example taylorize_ir
+(; t, x, dx, rv) = TaylorIntegration.init_expansions(0.0, x0, 25, pendula!, n)
+TaylorIntegration.jetcoeffs!(Val(pendula!), t, x, dx, n, rv)
+@assert x[1][1] == x0[n+1]
+@assert x[n+1][1] ≈ acceleration(x0[1])
+```
+
 We can use the same equations for jet transport. For a single pendulum,
 let `u` and `v` denote variations of the initial angle and angular velocity,
 respectively. The following integration gives the Taylor expansion of the

@@ -1032,6 +1032,102 @@ end
     @test all(x[2][k+1] == -x[1][k] / (k+1) for k in 0:7)
 end
 
+@taylorize function time_derivative!(dx, x, n, t)
+    for i in 1:n
+        dx[i] = -x[i]
+        dx[n+i] = t
+    end
+    return nothing
+end
+
+@taylorize function time_argument!(dx, x, p, t...)
+    dx[1] = t[1] - x[1]
+    return nothing
+end
+
+@testset "Taylor expansions for jetcoeffs!" begin
+    x0 = [0.25 + Taylor1(4), 0.5 - Taylor1(4)]
+    check_coefficients(time_argument!, x0[1:1], nothing, 8; t0 = 0.0)
+
+    # The fixed indices of oscillator! give a tuple of derivatives.
+    (; t, x, dx, rv) = TI.init_expansions(0.0, x0, 8, oscillator!)
+    t.coeffs[2] = dx[1][0]
+    TI.TaylorSeries.identity!(t[1], one(x0[1]))
+    TI.jetcoeffs!(Val(oscillator!), t, x, dx, nothing, rv)
+    @test dx[2][1] == 1 - x0[2]
+    @test x[2][2] == (1 - x0[2]) / 2
+
+    for cache in (
+        TI.init_expansions(0.0, x0, 8, time_derivative!, 1),
+        TI.init_cache(TI.NonDenseOutput(), 0.0, x0, 10, 8, time_derivative!, 1),
+    )
+        (; t, x, dx, rv) = cache
+        @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)
+        @test x[2][2] == 0.5
+        @test dx[2][1] == 1.0
+
+        # Computing dx[1][0] must not change t[1] before the next order.
+        saved = t[1]
+        t.coeffs[2] = dx[1][0]
+        TI.TaylorSeries.identity!(t[1], 2 * saved)
+        @test (@allocated TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)) == 0
+        @test x[2][2] == 1.0
+        @test dx[2][1] == 2.0
+
+        t.coeffs[2] = saved
+        @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)
+        @test x[2][2] == 0.5
+        @test dx[2][1] == 1.0
+    end
+end
+
+@testset "Coefficients of the derivatives" begin
+    u = Taylor1(4)
+    x0 = [0.25 + u, 0.5 - u]
+    indices = [1, 2]
+    standalone = check_coefficients(combinations!, x0, indices, 8; t0 = 0.0)
+    @test isnothing(standalone.storage)
+
+    for cache in (
+        TI.init_cache(TI.NonDenseOutput(), 0.0, x0, 10, 8, combinations!, indices),
+        TI.init_cache(TI.TimeRangeOutput(0.0:0.1:0.5), x0, 10, 8, combinations!, indices),
+    )
+        (; t, x, dx, rv) = cache
+        @test cache.parse_eqs === Val(true)
+        @test all(rv.storage[i,k+1] === dx[i][k] for i in eachindex(dx), k in 0:8)
+        dx[1][8][0] = 3.0
+        @test (@allocated TI.jetcoeffs!(Val(combinations!), t, x, dx, indices, rv)) == 0
+        @test all(dx[1][k] == -x[2][k] for k in 0:7)
+        @test all(dx[2][k] == x[1][k] + x[2][k] for k in 0:7)
+        @test dx[1][8] == 3.0
+
+        # Two derivatives may share a coefficient even at different orders.
+        # The assignment to the second derivative must be the last one.
+        saved = dx[1][1]
+        dx[1].coeffs[2] = dx[2][0]
+        TI.jetcoeffs!(Val(combinations!), t, x, dx, indices, rv)
+        @test dx[1][1] === dx[2][0]
+        @test dx[2][0] == x0[1] + x0[2]
+        @test x[1][2] == -x[2][1] / 2
+        dx[1].coeffs[2] = Taylor1(3)
+        @test_throws DimensionMismatch TI.jetcoeffs!(Val(combinations!), t, x, dx, indices, rv)
+        dx[1].coeffs[2] = saved
+
+        # Reuse the cache with other expansions, then with the original ones.
+        check_coefficients(combinations!, x0, [2, 1], 8; t0 = 0.0, rv)
+        TI.jetcoeffs!(Val(combinations!), t, x, dx, indices, rv)
+        @test dx[1][1] == -x[2][1]
+    end
+
+    # One derivative is a dependent variable and the other is a difference.
+    cache = TI.init_cache(TI.NonDenseOutput(), 0.0, x0, 10, 8, differences!, 1)
+    TI.jetcoeffs!(Val(differences!), cache.t, cache.x, cache.dx, 1, cache.rv)
+    @test all(cache.dx[1][k] == cache.x[1][k] for k in 0:7)
+    @test all(cache.dx[2][k] == cache.x[1][k] - cache.x[2][k] for k in 0:7)
+end
+
 @taylorize function reversed_loop!(dx, x, indices, t)
     n = length(x)
     for i in indices
