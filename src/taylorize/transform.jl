@@ -33,40 +33,61 @@ end
     capture_types!(ir, expr, args, uses)
 
 Use the declared type of an optional parameter captured by a function.
-Otherwise the type of the function can change between steps.
+A call with this parameter can also return arrays of different dimensions.
+Keep both possible types so that the function has the same type at each step.
 """
 function capture_types!(ir, expr, args, uses)
     definition(v) = v isa Variable && haskey(ir, v) ? ir[v].expr : nothing
+    function optional_field(field)
+        IRTools.isexpr(field, :call) && length(field.args) == 3 &&
+            field.args[1] === GlobalRef(Base, :getproperty) && field.args[3] isa QuoteNode ||
+            return
+        index = findfirst(==(field.args[2]), IRTools.arguments(ir))
+        (isnothing(index) || index > length(args)) && return
+        P, name = args[index], field.args[3].value
+        isconcretetype(P) && hasfield(P, name) || return
+        U = fieldtype(P, name)
+        U isa Union && Nothing <: U && isconcretetype(Base.nonnothingtype(U)) || return
+        return U
+    end
     ctor = first(expr.args)
-    call = definition(ctor)
-    IRTools.isexpr(call, :call) && call.args[1] === GlobalRef(Core, :apply_type) &&
+    constructor = definition(ctor)
+    IRTools.isexpr(constructor, :call) && constructor.args[1] === GlobalRef(Core, :apply_type) &&
         uses[ctor] == 1 || return
     # Change only the types used to construct this function. An explicit
     # typeof(x) in the equations must still give the type of the value.
-    for v in @view call.args[3:end]
+    for v in @view constructor.args[3:end]
         op = definition(v)
         IRTools.isexpr(op, :call) && length(op.args) == 2 && uses[v] == 1 &&
             op.args[1] in (GlobalRef(Core, :typeof), GlobalRef(Core, :_typeof_captured_variable)) ||
             continue
         x = op.args[2]
         x in @view(expr.args[2:end]) || continue
-        field = definition(x)
-        IRTools.isexpr(field, :call) && length(field.args) == 3 &&
-            field.args[1] === GlobalRef(Base, :getproperty) && field.args[3] isa QuoteNode ||
-            continue
-        index = findfirst(==(field.args[2]), IRTools.arguments(ir))
-        (isnothing(index) || index > length(args)) && continue
-        P, name = args[index], field.args[3].value
-        isconcretetype(P) && hasfield(P, name) || continue
-        U = fieldtype(P, name)
-        U isa Union && Nothing <: U && isconcretetype(Base.nonnothingtype(U)) || continue
-        ir[v] = Expr(:call, capture_type, U, x, op.args[1])
+        call = definition(x)
+        IRTools.isexpr(call, :call) || continue
+        U = optional_field(call)
+        if !isnothing(U)
+            ir[v] = Expr(:call, capture_type, U, x, op.args[1])
+        elseif length(call.args) >= 2 && first(call.args) isa GlobalRef
+            # A helper with an optional last argument can return its
+            # first argument or construct a new array.
+            U = optional_field(definition(last(call.args)))
+            isnothing(U) && continue
+            ir[v] = Expr(:call, capture_type, U, x, op.args[1], call.args[1:end-1]...)
+        end
     end
     return nothing
 end
 
 # An overloaded getproperty may return a value of a different type.
 @inline capture_type(U, x, f) = x isa U ? U : f(x)
+
+# The type of an array returned by an overloaded method may differ
+# from the inferred type. Always check the result before using it.
+@inline function capture_type(U, x, f, op::F, args::Vararg{Any,N}) where {F,N}
+    R = Base.promote_op(op, map(Core.Typeof, args)..., U)
+    return R isa Union && R <: Array && x isa R ? R : f(x)
+end
 
 """
     Derivative(op, a, b)
@@ -197,7 +218,8 @@ end
     # Only the outer call can return the derivatives in place of the value
     # of f!. Return nothing to evaluate_order! to use the usual method of j.
     derivatives = args[3] === typeof(evaluate_order!)
-    derivatives && (args = (args[1], args[2], args[4:end]...))
+    recurse = args[3] === typeof(by_order)
+    (derivatives || recurse) && (args = (args[1], args[2], args[4:end]...))
     meta = IRTools.meta(Tuple{args[3:end]...})
     # Leave Julia's thread pool queries to Julia. The loop itself has
     # a method of Jet and its body belongs to the calling module.
@@ -215,6 +237,29 @@ end
         return :(throw(ArgumentError($msg)))
     end
     ir = IR(meta)
+    if !derivatives && !recurse
+        types = args[3:end]
+        update = cached_update(ir, types)
+        isnothing(update) || return update
+        expansions = solution_update(ir, types)
+        if !isnothing(expansions)
+            return quote
+                $(Expr(:meta, :inline))
+                if !$(expansions.check)
+                    return methodinstance(args[1], args[2], by_order, args[3:end]...)
+                end
+                if iszero(args[1])
+                    dest, source = $(expansions.dest), $(expansions.source)
+                    check_output!(methodinstance, dest, source)
+                    $(expansions.f)(dest, source, $(expansions.time)) === nothing ||
+                        throw(ArgumentError("Expected nothing"))
+                end
+                return nothing, args[2]
+            end
+        end
+        result = expansion_result(ir, types)
+        isnothing(result) || return result
+    end
     f = first(IRTools.arguments(ir))
     inputs = IRTools.arguments(ir)[2:end]
     # Turn f(args...) into (value, n) = apply(j, k, n, f, args...). A local
@@ -306,6 +351,7 @@ end
         rule = IRTools.meta(Tuple{j, args...})
         rule !== nothing && rule.method.sig === Tuple{Jet,Vararg{Any}} || return :(return nothing)
     end
+    needed = complete_arguments(ir)
     results = Dict{Variable,Variable}()
     checked = Dict{QuoteNode,Variable}()
     for (v, st) in ir
@@ -334,7 +380,9 @@ end
                 operands[1] === GlobalRef(meta.method.module, meta.method.name))
         call = direct ? Expr(:call, IRTools.self, k, n, operands...) :
             Expr(:call, apply, IRTools.self, k, n, operands...)
-        if save && haskey(saved, v)
+        if v in needed
+            call = Expr(:call, complete_argument, IRTools.self, k, n, operands...)
+        elseif save && haskey(saved, v)
             call = Expr(:call, GlobalRef(@__MODULE__, :derivative), IRTools.self, k, n,
                 saved[v]..., operands...)
         elseif buffered && operands[1] === GlobalRef(Base, :setindex!) && operands[2] === dx
@@ -395,6 +443,6 @@ end
         end
         br.args[1] = push!(b, Expr(:call, Core.tuple, value, n))
     end
-    derivatives && IRTools.argument!(ir; at=3) # evaluate_order!
+    (derivatives || recurse) && IRTools.argument!(ir; at=3) # evaluate_order!
     return ir
 end

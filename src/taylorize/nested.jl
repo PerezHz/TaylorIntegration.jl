@@ -13,6 +13,9 @@ For an array, tuple or named tuple of parameters, check each entry.
 end
 @inline complete(j, params::Union{Tuple,NamedTuple,AbstractArray}) =
     all(x -> complete(j, x), params)
+# A function can use only the first few entries of a temporary array.
+@inline complete(j, a::Array{<:Taylor1}) =
+    all(i -> isassigned(a, i) && complete(j, a[i]), eachindex(a))
 @inline complete(j, x) = isbits(x)
 
 """

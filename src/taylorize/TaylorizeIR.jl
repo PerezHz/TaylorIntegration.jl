@@ -78,6 +78,10 @@ mutable struct Jet{T,S,N} <: TI.AbstractRetAlloc{Taylor1{T}}
     # as initial conditions for a nested call to jetcoeffs!.
     const complete::Vector{Pair{Taylor1{T},Bool}}
     const shifts::Vector{Pair{Taylor1{S},Bool}}
+    # Disjoint storage for in-place calculations at order zero.
+    state::AbstractArray{Taylor1{T},N}
+    derivatives::AbstractArray{Taylor1{T},N}
+    const written::Set{UInt}
     time::Taylor1{S}
     const parent::Union{Nothing,Jet{T,S,N}}
     workers::Union{Nothing,Vector{Worker}}
@@ -93,7 +97,7 @@ function Jet(t::Taylor1{S}, rhs::Array{Taylor1{T}}, x::Taylor1{T} = t, parent = 
     shifts = T === S ? complete : Pair{Taylor1{S},Bool}[]
     return Jet(
         order(t), tmp, times, 0, zero(x), rhs, nothing, Array[], Int[], 0, Base.IdSet{Array}(),
-        Array[], complete, shifts, t, parent, nothing, nothing, false,
+        Array[], complete, shifts, rhs, rhs, Set{UInt}(), t, parent, nothing, nothing, false,
     )
 end
 
@@ -197,6 +201,7 @@ known to all orders at the previous step.
 """
 @inline function reset!(j, t)
     j.time = t
+    isempty(j.written) || empty!(j.written)
     empty!(j.captured)
     empty!(j.complete)
     j.shifts === j.complete || empty!(j.shifts)
@@ -206,6 +211,8 @@ end
 include("rules.jl")
 include("arrays.jl")
 include("nested.jl")
+include("complete.jl")
+include("updates.jl")
 include("threads.jl")
 
 """
@@ -265,6 +272,7 @@ Taylor expansions and arrays for `jetcoeffs!`.
 """
 function allocate(f::F, t, x::Taylor1{T}, params) where {F,T}
     j = Jet(t, Taylor1{T}[], x)
+    j.state = [x]
     dx, n = j(0, 0, f, x, params, t)
     expansion!(j, 0, n, dx)
     return j
@@ -318,6 +326,8 @@ already assigned and initialize the others, e.g., when `dx = similar(x)`.
 Return `true` if the derivatives can be saved at each order.
 """
 @noinline function init_rhs!(j::Jet{T,S}, x, dx, t = j.time) where {T,S}
+    j.state = x
+    j.derivatives = dx
     storage = T <: TS.AbstractSeries && dx isa Vector ? j.storage : nothing
     direct = !isnothing(storage) && size(storage, 2) == length(dx) + (T === S) &&
         (T !== S || original(j, storage, length(dx) + 1, t))
@@ -361,9 +371,10 @@ Compute the Taylor coefficients of the solution by evaluating the equations
 one order at a time. At order `k` the temporary expansions in `j` already
 contain the coefficients of orders `0` through `k-1`.
 """
-function coefficients!(f::F, t, x, params::P, j) where {F,P}
+function coefficients!(f::F, t, x, params::P, j::Jet{T}) where {F,P,T}
     check_order(j, t)
     reset!(j, t)
+    (j.state::Vector{Taylor1{T}})[1] = x
     check_order(j, x)
     count = (0, 0, 0)
     for k in 0:j.degree-1

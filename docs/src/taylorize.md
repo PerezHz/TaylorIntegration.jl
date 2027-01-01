@@ -293,9 +293,45 @@ variables and order in `u` and `v` as the initial conditions.
 
 ## Functions evaluated at order zero
 
-In some cases a single call computes all the Taylor coefficients at
-order zero. For instance, the evaluation of an ephemeris at a shifted
-time gives the coefficients at all orders. Suppose that
+At the beginning of each step we know all the Taylor coefficients of
+the independent variable `t`. We call such an expansion *complete*.
+The same holds for the solution of a second system of ODEs after
+calling `jetcoeffs!` for that system. For a dependent variable `x[i]`,
+on the other hand, we only know the constant term at order zero.
+
+Consider the derivative of a function of time. Computing the coefficient
+of order `k` of the derivative requires the coefficient of order `k+1`
+of the function. We can use
+
+```julia
+function time_slope(a)
+    c = zero(a)
+    for k in eachindex(c)
+        TaylorSeries.differentiate!(c, a, k)
+    end
+    return c
+end
+
+@taylorize function forced!(dx, x, p, t)
+    dx[1] = time_slope(2 * sin(t)) - x[1]
+    return nothing
+end
+```
+
+Here `@taylorize` computes the complete expansion of `2 * sin(t)` and
+evaluates `time_slope` once per step. Replacing `t` by `x[1]` in this
+call would require coefficients which are still unknown.
+
+The macro also recognizes some functions that return a new vector
+or matrix of Taylor expansions, and some in-place evaluations of a
+`TaylorSolution` or computations with auxiliary variables in a
+`RetAlloc`. The result must depend only on the arguments and constants.
+Use independent storage for each result and leave its coefficients
+unchanged for the rest of the step. In a threaded loop each iteration
+must write to a different destination.
+
+For other functions that compute all the coefficients at order zero
+we can give an explicit rule. For instance, suppose that
 `ephemeris!(y, t)` stores the result in `y` and returns `nothing`. We
 can indicate that this function need only be called at order zero with
 
