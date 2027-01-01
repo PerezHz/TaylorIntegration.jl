@@ -298,10 +298,10 @@ Construct a vector of Taylor expansions in a temporary array. Restore
 the entries at each order. In particular, both entries of `[a, a]`
 refer to the same expansion.
 """
-@inline function (j::Jet{T})(
-    k, n::Int, ::typeof(Base.vect), a::Taylor1{T}, rest::Vararg{Taylor1{T},N},
-) where {T,N}
-    v = workspace!(j, k, (N + 1,))
+@inline function (j::Jet{T,S})(
+    k, n::Int, ::typeof(Base.vect), a::Taylor1{U}, rest::Vararg{Taylor1{U},N},
+) where {T,S,U<:Union{T,S},N}
+    v = workspace!(j, k, (N + 1,), typeof(a))
     v[1] = a
     for i in eachindex(rest)
         v[i+1] = rest[i]
@@ -316,8 +316,10 @@ end
 Copy the entries of `a` or a slice of `a` to a temporary array. For a
 single element return the corresponding expansion directly.
 """
-@inline function (j::Jet{T})(k, n::Int, ::typeof(copy), a::AbstractArray{Taylor1{T}}) where {T}
-    return (; workspace = copyto!(workspace!(j, k, size(a)), a), n)
+@inline function (j::Jet{T,S})(
+    k, n::Int, ::typeof(copy), a::AbstractArray{Taylor1{U}},
+) where {T,S,U<:Union{T,S}}
+    return (; workspace = copyto!(workspace!(j, k, size(a), eltype(a)), a), n)
 end
 
 @inline function (j::Jet{T})(

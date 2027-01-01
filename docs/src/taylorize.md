@@ -319,11 +319,15 @@ end
 ```
 
 Here `@taylorize` computes the complete expansion of `2 * sin(t)` and
-evaluates `time_slope` once per step. Replacing `t` by `x[1]` in this
-call would require coefficients which are still unknown. On the other
-hand, if `f(a) = -a`, the coefficient of order `k` of `f(sin(t))` only
-requires the coefficient of the same order of `sin(t)`. In this case
-`@taylorize` uses the usual recursion.
+evaluates `time_slope` once per step. We can also define
+`wave(t) = 2 * sin(t)` and write `time_slope(wave(t))`. In jet transport
+these functions of time can have real coefficients even when the
+coefficients of `x[1]` are Taylor polynomials.
+
+Replacing `t` by `x[1]` in this call would require coefficients which
+are still unknown. If `f(a) = -a`, the coefficient of order `k` of
+`f(sin(t))` only requires the coefficient of the same order of `sin(t)`.
+In this case `@taylorize` uses the usual recursion.
 
 The macro also recognizes some functions that return a new vector
 or matrix of Taylor expansions, and some in-place evaluations of a
@@ -336,6 +340,11 @@ For instance, if a call to `jetcoeffs!` computes the coefficients of
 For in-place evaluations, use independent storage for each result and
 leave its coefficients unchanged for the rest of the step. In a threaded
 loop each iteration must write to a different destination.
+
+Two calls can write to different entries of the same array. For instance,
+if a loop copies all the coefficients from the auxiliary variables in a
+`RetAlloc` to `a[i]`, we can use `time_slope(a[i])` after the call.
+Assigning only the constant term of `a[i]` does not suffice.
 
 For other functions that compute all the coefficients at order zero
 we can give an explicit rule. For instance, suppose that
@@ -364,7 +373,7 @@ the method of `jetcoeffs!` evaluates `rotation(t)` once at the beginning
 of each step and saves the Taylor expansions of the matrix entries.
 Use `::Taylor1` for a single expansion and `::Vector` for a vector.
 The order and the type of the coefficients must be the same as those
-of the dependent variables.
+of the time or the dependent variables.
 
 This declaration applies to all positional methods of the function.
 The quantities needed for the computation must be known at order zero

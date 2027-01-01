@@ -31,21 +31,23 @@ needs its higher coefficients at order zero. For example, in
 whereas a negation only uses the coefficient of the current order.
 """
 @inline function complete_argument(
-    j::Jet{T}, k, n, needed, f::F, args::Vararg{Any,N},
-) where {T,F,N}
-    if needed
-        if f isa Function && parentmodule(f) !== Base
-            if !needs_complete(f) && order_zero_call(f, args...).literal
-                return by_order(j, k, n, f, false, true, args...)
-            end
-        elseif any(a -> a isa Taylor1{T}, args) &&
-                all(a -> a isa Union{Taylor1{T},Real,typeof(^),Val}, args) &&
-                Base.promote_op(f, map(typeof, args)...) === Taylor1{T} &&
-                complete_at_zero(j, k, args)
-            return at_order_zero(f, j, k, n, Taylor1, args...)
+    j::Jet{T,S}, k, n, needed, f::F, args::Vararg{Any,N},
+) where {T,S,F,N}
+    needed || return apply(j, k, n, f, args...)
+    if f isa Function && parentmodule(f) !== Base
+        if !needs_complete(f) && order_zero_call(f, args...).result
+            return by_order(j, k, n, f, true, true, args...)
         end
+    elseif any(a -> a isa Union{Taylor1{T},Taylor1{S}}, args) &&
+            all(a -> a isa Union{Taylor1{T},Taylor1{S},Real,typeof(^),Val}, args) &&
+            Base.promote_op(f, map(typeof, args)...) in (Taylor1{T}, Taylor1{S}) &&
+            complete_at_zero(j, k, args)
+        return at_order_zero(f, j, k, n, Taylor1, args...)
     end
-    return apply(j, k, n, f, args...)
+    # A product can return a named tuple for reuse in a sum. Keep the
+    # same return type here as for a complete expansion.
+    value, m = apply(j, k, n, f, args...)
+    return value, m
 end
 
 # A time shift already gives all the coefficients at order zero.
@@ -106,13 +108,13 @@ the coefficients. The same method can be called with the time or with
 a dependent variable. In the latter case use the usual recursion.
 """
 @inline function by_order(
-    j::Jet{T}, k, n, f::F, coefficients, constants, args::Vararg{Any,N},
-) where {T,F,N}
+    j::Jet{T,S}, k, n, f::F, coefficients, constants, args::Vararg{Any,N},
+) where {T,S,F,N}
     R = Base.promote_op(f, map(typeof, args)...)
-    if constants && coefficients && R === Taylor1{T} && complete_at_zero(j, k, args)
+    if constants && coefficients && R in (Taylor1{T}, Taylor1{S}) && complete_at_zero(j, k, args)
         return at_order_zero(f, j, k, n, Taylor1, args...)
-    elseif constants && (R === Matrix{Taylor1{T}} || R === Vector{Taylor1{T}}) &&
-            !any(a -> a isa R, args)
+    elseif constants && isconcretetype(R) && R <: VecOrMat &&
+            eltype(R) in (Taylor1{T}, Taylor1{S}) && !any(a -> a isa R, args)
         # Keep references to the expansions. A nested call to jetcoeffs!
         # may update one of them after the array has been constructed.
         saved = workspace!(j, k, (), Union{Nothing,R})
@@ -122,7 +124,7 @@ a dependent variable. In the latter case use the usual recursion.
             if !isnothing(result)
                 for a in result
                     check_order(j, a)
-                    push!(j.complete, a => false)
+                    push!(complete_expansions(j, a), a => false)
                 end
             end
         end
@@ -163,8 +165,8 @@ function expansion_result(ir, types)
     coefficients = constructor === zero
     cached = constructor === getindex
     literal = constructor === Base.vect
-    coefficients || cached || literal ||
-        any(f -> f === constructor, (hvcat, vcat, hcat, +, -, *, /, Base.materialize)) || return
+    coefficients || cached || literal || arithmetic(constructor) ||
+        any(f -> f === constructor, (hvcat, vcat, hcat, Base.materialize)) || return
     arrays = [a for (a, t) in zip(inputs, types) if t <: Array]
     uses = IRTools.Inner.usecounts(ir)
     globals = Set{GlobalRef}()
@@ -221,13 +223,13 @@ end
     order_zero_call(f, args...)
 
 A function containing only arithmetic operations needs one coefficient
-at a time. For a vector such as `[sin(t), cos(t)]`, use all the coefficients
-only when required by a subsequent call.
+at a time. Compute all the coefficients of its result or of a vector
+such as `[sin(t), cos(t)]` only when required by a subsequent call.
 """
 function order_zero_call end
 
 @dynamo function order_zero_call(args...)
-    unknown = :(return (inputs = true, literal = false))
+    unknown = :(return (inputs = true, result = false))
     first(args) <: Function || return unknown
     ir = IR(args...)
     isnothing(ir) && return unknown
@@ -235,15 +237,15 @@ function order_zero_call end
     # arguments require a method which accepts them independently of type.
     generic = length(args) == 2 || Tuple{first(args),Vararg{Any,length(args)-1}} <:
         ir.meta.method.sig
-    simple = generic && all(ir) do (_, st)
+    simple = all(ir) do (_, st)
         ex = st.expr
         IRTools.isexpr(ex, :call) || return false
         f = binding(ex.args[1])
         return arithmetic(f) || f === Base.vect
     end
     result = expansion_result(ir, args)
-    literal = !isnothing(result) && result.literal && result.constants
-    return :(return (inputs = $(!simple), literal = $literal))
+    save = !isnothing(result) && (result.literal || simple) && result.constants
+    return :(return (inputs = $(!(generic && simple)), result = $save))
 end
 
 """
@@ -253,9 +255,10 @@ Check for an explicit rule or a function of Taylor expansions that
 needs its arguments at all orders. A branch which is never taken need
 not have defined the function.
 """
-@inline function needs_complete(j, mod, name, nargs)
+@inline function needs_complete(j::Jet{T,S}, mod, name, nargs) where {T,S}
     isdefined(mod, name) || return false
     f = getfield(mod, name)
     # Only the type of the expansion enters the choice of method.
-    return needs_complete(f) || order_zero_call(f, ntuple(_ -> j.aux, Val(nargs))...).inputs
+    return needs_complete(f) || order_zero_call(f, ntuple(_ -> j.aux, Val(nargs))...).inputs ||
+        (T !== S && order_zero_call(f, ntuple(_ -> j.time, Val(nargs))...).inputs)
 end

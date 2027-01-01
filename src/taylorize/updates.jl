@@ -174,7 +174,9 @@ end
 Look for a call computing the coefficients in a RetAlloc, followed by
 loops copying them into the first argument. The input expansion must
 be complete, including when this method also accepts a dependent
-variable to specify the type of the destination.
+variable to specify the type of the destination. Check only the entries
+written by the call and distinguish assignments to all the coefficients
+of an expansion from assignments to a single coefficient.
 """
 function cached_update(ir, types)
     Base.@nospecialize types
@@ -223,29 +225,88 @@ function cached_update(ir, types)
         for br in IRTools.branches(bb) if IRTools.isreturn(br)) || return
     # After the call allow only loops copying entries from rv to dest.
     origins = Dict(inputs[2] => :dest, inputs[end] => :cache)
+    indices = nothing
+    ranges = Dict{Variable,Expr}()
+    loops = 0
     wrote = false
+    full = false
     for (v, st) in Iterators.drop(ir, 1 + qualified)
         st.expr isa QuoteNode && continue
         IRTools.isexpr(st.expr, :call) || return
         op = st.expr.args
-        if op[1] in (GlobalRef(Base, :getindex), GlobalRef(Base, :getproperty))
+        if op[1] === GlobalRef(Base, :getindex) && op[2] === inputs[2]
+            # All references to dest must select the same entry in a
+            # given iteration, e.g. dest[i, j, body] in a loop over i, j.
+            isnothing(indices) || indices == op[3:end] || return
+            indices = op[3:end]
+            origins[v] = :entry
+        elseif op[1] in (GlobalRef(Base, :getindex), GlobalRef(Base, :getproperty))
             haskey(origins, op[2]) || return
-            origins[v] = origins[op[2]]
+            origins[v] = origins[op[2]] === :entry ? :coefficient : origins[op[2]]
+        elseif op[1] === GlobalRef(Base, :iterate) && length(op) == 2
+            # Follow the range from iterate to the loop variable.
+            branches = IRTools.branches(IRTools.block(ir, v))
+            length(branches) == 2 && op[2] isa Variable && haskey(ir, op[2]) || return
+            br = last(branches)
+            br.args == [v] && !IRTools.isreturn(br) || return
+            args = IRTools.arguments(IRTools.block(ir, br.block))
+            range = ir[op[2]].expr
+            length(args) == 1 && IRTools.isexpr(range, :call) || return
+            ranges[only(args)] = range
+            loops += 1
+        elseif op[1] === GlobalRef(Core, :getfield) && op[3] === 1 && haskey(ranges, op[2])
+            ranges[v] = ranges[op[2]]
         elseif op[1] === GlobalRef(Core, :apply_type)
             origins[v] = :type
         elseif get(origins, op[1], nothing) === :type && length(op) == 2 &&
                 get(origins, op[2], nothing) === :cache
             origins[v] = :cache
         elseif op[1] === GlobalRef(Base, :setindex!)
-            op[2] !== inputs[2] && get(origins, op[2], nothing) === :dest &&
+            target = get(origins, op[2], nothing)
+            !wrote && target in (:entry, :coefficient) &&
                 get(origins, op[3], nothing) === :cache || return
             wrote = true
+            # Only a loop over eachindex(dest[...]) writing coefficient
+            # k at each iteration supplies the complete Taylor expansion.
+            if target === :entry && length(op) == 4 && haskey(ranges, op[4]) &&
+                    IRTools.block(ir, op[4]) == IRTools.block(ir, v)
+                range = ranges[op[4]].args
+                full = length(range) == 2 && binding(range[1]) === eachindex &&
+                    get(origins, range[2], nothing) === :entry &&
+                    IRTools.block(ir, v) in IRTools.successors(IRTools.block(ir, v))
+            end
         elseif !(op[1] isa GlobalRef && op[1].name in
                 (:axes, :eachindex, :iterate, :not_int, :(===), :getfield))
             return
         end
     end
-    wrote || return
+    wrote && !isnothing(indices) || return
+    # Use the same ranges as the copy. With linear indexing, axes(A, 1)
+    # and eachindex(A) need not select the same entries of a matrix.
+    dimensions = 0
+    for (d, index) in pairs(indices)
+        index isa Int && continue
+        l = findfirst(==(index), inputs)
+        if !isnothing(l) && types[l] <: Base.BitInteger
+            indices[d] = :(args[$(l+2)])
+        elseif haskey(ranges, index)
+            range = ranges[index].args
+            if binding(range[1]) === axes && range[2:end] == [inputs[2], d]
+                indices[d] = :(axes(dest, $d))
+            elseif length(indices) == 1 && binding(range[1]) === eachindex &&
+                    range[2:end] == [inputs[2]]
+                indices[d] = :(eachindex(dest))
+            else
+                return
+            end
+            dimensions += 1
+        else
+            return
+        end
+    end
+    # Each loop has an initial and a subsequent call to iterate. Branches
+    # within the loops can omit entries of the destination.
+    full &= length(IRTools.blocks(ir)) == 2loops + 1 && loops == dimensions + 1
     # Keep the original call, replacing just the time by a copy. Pass
     # the expansions separately to avoid iterating over a tuple of
     # expansions, indices and auxiliary variables at each entry.
@@ -258,12 +319,18 @@ function cached_update(ir, types)
         if iszero(k)
             complete(j, t) || throw(ArgumentError("Expected complete time"))
             writable(j, dest) && throw(ArgumentError("Expected a separate destination"))
-            for l in eachindex(dest)
-                isassigned(dest, l) && check_output!(j, dest[l], $(inputs...))
+            entries = view(dest, $(indices...))
+            for a in entries
+                check_output!(j, a, $(inputs...))
             end
             TS.identity!(saved, t)
             $call === dest && isequal(saved.coeffs, t.coeffs) ||
                 throw(ArgumentError("Unexpected result at order zero"))
+            if $full
+                for a in entries
+                    push!(complete_expansions(j, a), a => false)
+                end
+            end
         end
         return dest, n+1
     end

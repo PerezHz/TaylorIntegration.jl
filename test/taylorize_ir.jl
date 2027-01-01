@@ -742,6 +742,15 @@ end
 end
 
 wrapped_slope(a) = time_slope(a)
+wave(t) = 2 * sin(t)
+
+@taylorize function waves!(dx, x, p, t)
+    dx[1] = time_slope(2 * sin(t)) - x[1]
+    dx[2] = time_slope(wave(t)) - x[2]
+    dx[3] = time_slope(rotation(t)[1, 2]) + time_derivative(wave(t)) - x[3]
+    dx[4] = time_slope(time_matrix(t)[1, 2]) - x[4]
+    return nothing
+end
 
 @taylorize function time_arguments!(dx, x, p, t)
     a = sin(t)
@@ -820,6 +829,26 @@ end
     @test x == [t^2 / 2, 7t]
 end
 
+@testset "Derivatives of functions of time" begin
+    # The time can have real coefficients even when the initial
+    # conditions are complex numbers or Taylor polynomials.
+    u = only(variables(JetSpace(order = 2, variables = [:u])))
+    for q in (1.0, 1.0 + im, 1.0 + u, 1.0 + Taylor1(4))
+        x0 = fill(q, 4)
+        cache = TI.init_cache(TI.NonDenseOutput(), 0.0, x0, 10, 8, waves!)
+        @test cache.parse_eqs === Val(true)
+        @test cache.rv isa TI.TaylorizeIR.Jet
+        for t0 in (0.0, 0.25)
+            args = TI.init_expansions(t0, x0, 8)
+            ref = TI.init_expansions(t0, x0, 8)
+            TI.jetcoeffs!(Val(waves!), args..., nothing, cache.rv)
+            TI.jetcoeffs!(waves!, ref..., similar(ref[2]), nothing)
+            @test args[2] ≈ ref[2]
+            @test all(args[3][i][k] ≈ ref[3][i][k] for i in eachindex(x0) for k in 0:7)
+        end
+    end
+end
+
 const rate_calls = Ref(0)
 
 function rate_coefficients!(t, rv)
@@ -842,6 +871,42 @@ end
     return nothing
 end
 
+@taylorize function cached_pair!(dx, x, p, t)
+    cached_rate!(p.rates, 1, t, x[1], p.rv)
+    cached_rate!(p.rates, 2, sin(t), x[1], p.rv)
+    dx[1] = time_slope(p.rates[1]) + time_slope(p.rates[2])
+    return nothing
+end
+
+function cached_column!(rates, i, t, rv)
+    rate_coefficients!(t, rv)
+    for j in axes(rates, 1)
+        for k in eachindex(rates[j, i])
+            rates[j, i][k] = rv.v0[1][k]
+        end
+    end
+    return rates
+end
+
+function cached_axis!(rates, t, rv)
+    rate_coefficients!(t, rv)
+    for i in axes(rates, 1)
+        for k in eachindex(rates[i])
+            rates[i][k] = rv.v0[1][k]
+        end
+    end
+    return rates
+end
+
+function cached_constant!(rates, i, t, rv)
+    rate_coefficients!(t, rv)
+    for k in eachindex(rates[i])
+        rates[i][k] = rv.v0[1][k]
+        break
+    end
+    return rates
+end
+
 @testset "Taylor coefficients computed with RetAlloc" begin
     degree = 8
     t, x, dx = TI.init_expansions(0.0, [1.0], degree)
@@ -862,6 +927,43 @@ end
         @test_throws ArgumentError rv(0, 0, cached_rate!, dx, 1, t, zero(t), p.rv)
         @test_throws ArgumentError rv(0, 0, cached_rate!, p.rates, 1, t, x[1], p.rv)
     end
+
+    # Each call writes one expansion. Both are available for differentiation.
+    push!(p.rates, zero(t))
+    rv = TI._allocate_jetcoeffs!(Val(cached_pair!), t, x, dx, p)
+    for t0 in (0.0, 0.25)
+        t, x, dx = TI.init_expansions(t0, [1.0], degree)
+        rate_calls[] = 0
+        TI.jetcoeffs!(Val(cached_pair!), t, x, dx, p, rv)
+        @test rate_calls[] == 2
+        @test x[1] ≈ 1 + t - t0 + sin(t) - sin(t0)
+    end
+
+    j = TI.TaylorizeIR.Jet(t, dx)
+    a = [zero(t) for i in 1:2, l in 1:2]
+    j(0, 0, cached_column!, a, 1, t, p.rv)
+    @test TI.TaylorizeIR.complete(j, a[:, 1])
+    @test !any(c -> TI.TaylorizeIR.complete(j, c), a[:, 2])
+    j(0, 0, cached_column!, a, 2, t, p.rv)
+    @test TI.TaylorizeIR.complete(j, a)
+    @test_throws ArgumentError j(0, 0, cached_column!, a, 1, t, p.rv)
+
+    # With linear indexing this loop only writes the first column.
+    a = [zero(t) for i in 1:2, l in 1:2]
+    j(0, 0, cached_axis!, a, t, p.rv)
+    @test TI.TaylorizeIR.complete(j, a[:, 1])
+    @test !any(c -> TI.TaylorizeIR.complete(j, c), a[:, 2])
+    j(0, 0, cached_column!, a, 2, t, p.rv)
+    @test TI.TaylorizeIR.complete(j, a)
+
+    # A single assignment leaves the higher coefficients unknown.
+    b = [zero(t), t]
+    j(0, 0, cached_constant!, b, 1, t, p.rv)
+    @test b[1] == constant_term(t)
+    @test !TI.TaylorizeIR.complete(j, b[1])
+    @test_throws ArgumentError j(0, 0, cached_rate!, b, 2, t, x[1], p.rv)
+    b[2] = b[1]
+    @test_throws ArgumentError j(0, 0, cached_rate!, b, 2, t, x[1], p.rv)
 end
 
 # Obtain the Taylor coefficients at t0 from those at the beginning of the step.

@@ -199,7 +199,7 @@ end
 Set the time for the new step and discard the list of Taylor expansions
 known to all orders at the previous step.
 """
-@inline function reset!(j, t)
+function reset!(j, t)
     j.time = t
     isempty(j.written) || empty!(j.written)
     empty!(j.captured)

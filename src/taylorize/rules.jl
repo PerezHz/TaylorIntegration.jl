@@ -176,8 +176,7 @@ for op in (:+, :-, :*, :/)
             for i in 1:j.degree
                 TS.identity!(c, a, i)
             end
-            known = U === T ? j.complete : j.shifts
-            push!(known, c => false)
+            push!(complete_expansions(j, c), c => false)
         end
         # Products, sums and differences of two expansions do not read
         # lower coefficients of their result. A later sum may reuse c.
