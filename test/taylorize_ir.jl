@@ -1056,6 +1056,9 @@ end
     return nothing
 end
 
+struct AddIndex end
+Base.setindex!(x::Vector{<:Taylor1}, v::Taylor1, ::AddIndex) = setindex!(x, x[1] + v, 1)
+
 struct CopyIndex end
 Base.getindex(x::Vector{<:Taylor1}, ::CopyIndex) = deepcopy(x[1])
 Base.setindex!(x::Vector{<:Taylor1}, v::Taylor1, ::CopyIndex) = setindex!(x, v, 1)
@@ -1080,9 +1083,20 @@ end
     rv = check_coefficients(differences!, x0, 1, 8; t0 = 0.0)
     @test isempty(rv.tmp)
     check_coefficients(differences!, x0, 2, 8; t0 = 0.0, rv = rv)
+    # Integer indices of a different size need no additional arrays.
+    check_coefficients(differences!, x0, Int32(1), 8; t0 = 0.0, rv = rv)
+    @test length(rv.arrays) == 1
 
     # A special method of setindex! may replace a saved difference.
     check_coefficients(differences!, x0, CopyIndex(), 8; t0 = 0.0)
+
+    # Another method of setindex! may use the previously assigned difference.
+    (; t, x, dx, rv) = TI.init_expansions(0.0, x0, 8, differences!, AddIndex())
+    TI.jetcoeffs!(Val(differences!), t, x, dx, AddIndex(), rv)
+    @test all(dx[1][k] ≈ x[2][k] for k in 0:7)
+    @test all(x[1][k+1] ≈ x[2][k] / (k+1) for k in 0:7)
+    # Reuse the same arrays for an assignment which replaces the difference.
+    check_coefficients(differences!, x0, CopyIndex(), 8; t0 = 0.0, rv = rv)
 
     # The copy returned by getindex at order zero has no higher coefficients.
     t, x, dx = TI.init_expansions(0.0, x0, 8)
@@ -1174,6 +1188,32 @@ end
     return nothing
 end
 
+@taylorize function time_product!(dx, x, p, t)
+    dx[1] = x[1]
+    dx[2] = t * x[2]
+    return nothing
+end
+
+# A more specific method may supply its own auxiliary variables.
+function TI._allocate_jetcoeffs!(
+    ::Val{time_product!}, t::Taylor1{T}, x::Vector{Taylor1{T}}, dx::Vector{Taylor1{T}},
+    used::Ref{Bool},
+) where {T<:Taylor1}
+    used[] = true
+    return TI.TaylorizeIR.allocate(time_product!, t, x, dx, used)
+end
+
+@testset "Specialized auxiliary variables" begin
+    q0 = [0.25 + Taylor1(4), 0.5 - Taylor1(4)]
+    used = Ref(false)
+    TI.init_expansions(0.0, q0, 8, time_product!, used)
+    @test used[]
+    used[] = false
+    cache = TI.init_cache(TI.NonDenseOutput(), 0.0, q0, 10, 8, time_product!, used)
+    @test used[]
+    @test cache.parse_eqs === Val(true)
+end
+
 @testset "Shared coefficients in tuples of derivatives" begin
     # The recursion for sin(t) uses lower coefficients of the time.
     q0 = [0.25, 0.5]
@@ -1215,7 +1255,39 @@ end
         @test dx[1][1] === dx[2][0]
         @test dx[2][0] == x[2][1] == -q0[2]
         @test x[1][2] == q0[1] / 2
+
+        # The coefficients may already be shared when allocating the arrays.
+        rv = TI._allocate_jetcoeffs!(Val(signed_pair!), t, x, dx, nothing)
+        @test !TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        TI.jetcoeffs!(Val(signed_pair!), t, x, dx, nothing, rv)
+        @test dx[2][0] == -q0[2]
+        parsed, rv = TI._determine_parsing!(true, signed_pair!, t, x, dx, nothing)
+        @test parsed
+        @test !TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        @test dx[2][0] == -q0[2]
     end
+end
+
+@testset "Shared homogeneous polynomials in the derivatives" begin
+    u = variables(JetSpace(order = 2, variables = [:u, :v, :w, :z]))
+    q0 = [1.0 + u[1], 2.0 + u[2]]
+    (; t, x, dx, rv) = TI.init_expansions(0.0, q0, 3, signed_pair!)
+    # Only the terms of degree one share their numerical coefficients.
+    saved = dx[1][1][1]
+    dx[1][1].coeffs[2] = dx[2][0][1]
+    @test !TI.TaylorizeIR.init_rhs!(rv, x, dx)
+    TI.jetcoeffs!(Val(signed_pair!), t, x, dx, nothing, rv)
+    @test dx[2][0] == x[2][1] == -q0[2]
+    dx[1][1].coeffs[2] = saved
+    @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
+
+    # The time and a homogeneous polynomial can share the same array.
+    (; x, dx, rv) = TI.init_expansions(0.0, q0, 3, time_product!)
+    t = Taylor1(dx[1][0][1].coeffs)
+    t[1] = 1.0
+    @test !TI.TaylorizeIR.init_rhs!(rv, x, dx, t)
+    TI.jetcoeffs!(Val(time_product!), t, x, dx, nothing, rv)
+    @test x[2][2] == q0[2] / 2
 end
 
 @testset "Time expansion for tuples of derivatives" begin
@@ -1251,7 +1323,7 @@ end
     x0 = [0.25 + u, 0.5 - u]
     indices = [1, 2]
     standalone = check_coefficients(combinations!, x0, indices, 8; t0 = 0.0)
-    @test isnothing(standalone.storage)
+    @test !isnothing(standalone.storage)
 
     for cache in (
         TI.init_cache(TI.NonDenseOutput(), 0.0, x0, 10, 8, combinations!, indices),
@@ -1259,7 +1331,7 @@ end
     )
         (; t, x, dx, rv) = cache
         @test cache.parse_eqs === Val(true)
-        @test all(rv.storage[i,k+1] === dx[i][k] for i in eachindex(dx), k in 0:8)
+        @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
         dx[1][8][0] = 3.0
         @test (@allocated TI.jetcoeffs!(Val(combinations!), t, x, dx, indices, rv)) == 0
         @test all(dx[1][k] == -x[2][k] for k in 0:7)
@@ -1464,6 +1536,21 @@ end
         dx[i] = x[i] * a
     end
     return nothing
+end
+
+@taylorize real_time(x, p, t::Taylor1{<:Real}) = sin(t) * x
+@taylorize function real_time!(dx, x, p, t::Taylor1{<:Real})
+    dx[1] = sin(t) * x[1]
+    return nothing
+end
+
+@testset "Equations requiring a time with real coefficients" begin
+    q = 1 + Taylor1(2)
+    for (f, x0) in ((real_time, q), (real_time!, [q]))
+        @test_throws ArgumentError taylorinteg(f, x0, 0.0, 0.5, 16, 1e-14)
+    end
+    sol = taylorinteg(real_time, 1.0, 0.0, 0.5, 16, 1e-14)
+    @test last(sol.x) ≈ exp(1 - cos(0.5))
 end
 
 @taylorize parameter_rate(x, p, t) = sin(p + 1) * x

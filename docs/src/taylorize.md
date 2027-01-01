@@ -240,7 +240,11 @@ variables and order in `u` and `v` as the initial conditions.
 - With `Taylor1` initial conditions, each coefficient of the time `t` is
   a constant polynomial in the initial perturbation, as in the default method
   of [`TaylorIntegration.jetcoeffs!`](@ref). Use `t::Taylor1` or omit the
-  type declaration for `t` in the equations of motion. In `sin(t) * x[1]` the
+  type declaration for `t` in the equations of motion. The macro respects
+  the types declared in the equations. A declaration such as
+  `t::Taylor1{<:Real}` excludes a time with `Taylor1` coefficients. In this
+  case `taylorinteg` throws an `ArgumentError` for Taylor1 jet transport.
+  In `sin(t) * x[1]` the
   coefficients of `sin(t)` are computed at successive orders in time.
   For a polynomial parameter `p` in `sin(p) * x[1]`, all the coefficients
   of `sin(p)` are computed at order zero.

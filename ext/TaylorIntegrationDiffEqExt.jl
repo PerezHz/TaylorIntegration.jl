@@ -84,7 +84,8 @@ function ODEqCore.alg_cache(
     uT = Taylor1.(u, order)
     duT = zero.(Taylor1.(u, order))
     uauxT = similar(uT)
-    parse_eqs, rv = TaylorIntegration._determine_parsing!(alg.parse_eqs, f, tT, uT, duT, p)
+    parse_eqs, rv = TaylorIntegration._determine_parsing!(
+        alg.parse_eqs, f, tT, uT, duT, p; independent = true)
     return TaylorMethodCache(
         u,
         uprev,
@@ -422,6 +423,7 @@ end
 
 TaylorIntegration._determine_parsing!(parse_eqs::Bool, f::ODEFunction, t, x, params) =
     TaylorIntegration._determine_parsing!(parse_eqs, unwrapped_f(f.f), t, x, params)
-TaylorIntegration._determine_parsing!(parse_eqs::Bool, f::ODEFunction, t, x, dx, params) =
-    TaylorIntegration._determine_parsing!(parse_eqs, unwrapped_f(f.f), t, x, dx, params)
+TaylorIntegration._determine_parsing!(parse_eqs::Bool, f::ODEFunction, t, x, dx, params;
+        independent = false) = TaylorIntegration._determine_parsing!(
+    parse_eqs, unwrapped_f(f.f), t, x, dx, params; independent)
 end

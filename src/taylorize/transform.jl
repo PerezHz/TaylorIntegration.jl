@@ -112,6 +112,15 @@ method of `getindex` may return a copy at each order.
 end
 
 """
+    apply(j, k, n, d::Derivative)
+
+Compute the Taylor expansion of a saved sum or difference.
+"""
+@inline function apply(j, k, n, d::Derivative)
+    return d.b === j.aux ? apply(j, k, n, d.op, d.a) : apply(j, k, n, d.op, d.a, d.b)
+end
+
+"""
     assign_derivative!(j, k, n, a, v, i)
 
 Save the operands of the `i`-th derivative in `a` at order zero, or
@@ -127,10 +136,23 @@ assign its Taylor expansion to `j.rhs[i]` at each order.
 end
 
 @inline function assign_derivative!(j, k, n, a, v, i)
+    if !(i isa Union{Base.BitInteger,CartesianIndex})
+        # Another method of setindex! may use previous entries of dx.
+        # Remember which sums and differences precede this assignment.
+        pending = workspace!(j, k, (), Vector{Pair{Int,eltype(a)}})
+        if iszero(k)
+            isassigned(pending) || (pending[] = Pair{Int,eltype(a)}[])
+            empty!(pending[])
+            for l in eachindex(j.rhs)
+                j.rhs[l] === j.aux && push!(pending[], l => a[l])
+            end
+        end
+        for (l, d) in pending[]
+            j.rhs[l], n = apply(j, k, n, d)
+        end
+    end
     if v isa Derivative
-        # A method of setindex! may depend on the element type of dx.
-        v, n = v.b === j.aux ? apply(j, k, n, v.op, v.a) :
-            apply(j, k, n, v.op, v.a, v.b)
+        v, n = apply(j, k, n, v)
     end
     return store!(j, k, n, j.rhs, v, i)
 end
