@@ -180,6 +180,12 @@ function with_workers(f::F, j) where {F}
             for worker in workers
                 task = worker.task
                 isnothing(task) && continue
+                # The last loop has already finished. Give the worker
+                # time to return before yielding the calling task.
+                for _ in 1:256
+                    istaskdone(task) && break
+                    GC.safepoint()
+                end
                 # Failed tasks are reported by the threaded loop.
                 istaskdone(task) || wait(task)
                 @atomic worker.ready = false
@@ -237,7 +243,11 @@ function (j::Jet)(k, n::Int, run::typeof(Threads.threading_run), body::F, static
     # A delayed evaluation after the loop may need expansions constructed
     # inside it. Collect them only after all the groups have finished.
     if iszero(k)
-        for (local_jet, _) in tasks
+        for (local_jet, count) in tasks
+            # A later call may use an entry of a temporary array as its
+            # destination, also when the entry came from a nested loop.
+            iszero(count[1]) || push!(j.finished, (local_jet, count[1]))
+            append!(j.finished, local_jet.finished)
             for id in local_jet.written
                 remember!(j, id)
             end

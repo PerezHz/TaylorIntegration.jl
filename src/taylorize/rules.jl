@@ -352,9 +352,14 @@ As in TaylorSeries, the quadrant affects only the constant term.
 end
 
 # In jet transport the sign depends on the constant term of the polynomial.
-@inline function (j::Jet)(k, n::Int, ::typeof(abs), a::Taylor1)
+@inline function (j::Jet)(k, n::Int, ::typeof(abs), a::Taylor1{T}) where {T}
     a0 = TS.constant_term(a[0])
-    a0 > 0 && return j(k, n, +, a)
+    if a0 > 0
+        # For these coefficients TaylorSeries returns a itself. A nested
+        # call to jetcoeffs! may subsequently change its coefficients.
+        (T <: Real || (T <: TaylorN && TS.numtype(a[0]) <: Real)) && return a, n
+        return j(k, n, +, a)
+    end
     a0 < 0 && return j(k, n, -, a)
     throw(DomainError(a0, "abs(x) is not differentiable at x = 0"))
 end

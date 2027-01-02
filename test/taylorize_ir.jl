@@ -403,11 +403,13 @@ scale(a) = constant_term(a) * a
     # are used as arguments of another function.
     u1 = identity(a[1])
     u2 = same_value(a[2])
+    # Only for a positive constant term does abs return a[2] itself.
+    v = abs(a[2])
     # Both entries must see the coefficients computed by jetcoeffs!.
     saved = pair(a[1])
     TI.jetcoeffs!(Val(oscillator!), t, a, b, nothing, rv)
     y = evaluate(a, u - delay)
-    dx[1] = y[1] + before + saved[1] + scale(u1)
+    dx[1] = y[1] + before + saved[1] + scale(u1) + v
     dx[2] = alias + b[2] + y[2] + saved[2] + scale(u2)
     return nothing
 end
@@ -426,7 +428,7 @@ end
     inner = TI._allocate_jetcoeffs!(Val(oscillator!), args..., nothing)
     @test inner isa TI.TaylorizeIR.Jet
     rv = check_coefficients(delayed!, x0, (inner, 0.25), 12)
-    for t0 in (0.5, -0.25)
+    for t0 in (0.5, -0.25, -0.75)
         check_coefficients(delayed!, x0 .+ t0, (inner, 0.5), 12; t0, rv)
     end
     @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(aliased!), args..., inner)
@@ -1023,17 +1025,28 @@ function update_rate!(p, ind, t0, i)
     return nothing
 end
 
-@taylorize function local_rate!(dx, x, sol, t)
-    rates = [Taylor1(0.0, order(t))]
+function temporary_rates(x)
+    tmp = similar(x)
+    Threads.@threads for i in eachindex(x)
+        tmp[i] = -x[i]
+    end
+    # The new array still contains an expansion used by the loop.
+    return Taylor1{Float64}[tmp[1]]
+end
+
+@taylorize function local_rate!(dx, x, params, t)
+    sol, threaded = params
+    rates = threaded ? temporary_rates(x) : [Taylor1(0.0, order(t))]
     p = (; sol, rates)
     update_rate!(p, 1, constant_term(t), 1)
     dx[1] = rates[1] * x[1]
     return nothing
 end
 
-@taylorize function local_cache!(dx, x, rv, t)
+@taylorize function local_cache!(dx, x, params, t)
+    rv, threaded = params
     # Even a separate array can contain a temporary expansion.
-    rates = Taylor1{Float64}[Taylor1(0.0, order(t))]
+    rates = threaded ? temporary_rates(x) : Taylor1{Float64}[Taylor1(0.0, order(t))]
     cached_rate!(rates, 1, t, x[1], rv)
     dx[1] = rates[1] * x[1]
     return nothing
@@ -1076,13 +1089,24 @@ end
     # The result depends on the previous value of the destination.
     @test !TI.TaylorizeIR.writes_solution(add_rate!, Float64)
 
-    # The constructor resets the coefficients at each order. Use the
-    # default method of jetcoeffs! so the call is repeated as well.
+    # The coefficients of the source must be known at order zero, also
+    # when using the same auxiliary variables in a subsequent call.
+    args = TI.init_expansions(0.0, x0, 8)
+    p = (; sol = deepcopy(sol), rates = [Taylor1(8) for _ in x0], ind = 1,
+        indices = [2, 1], threaded = false)
+    rv = TI._allocate_jetcoeffs!(Val(solution_rates!), args..., p)
+    p.sol.p[1, 1] = args[2][1]
+    @test_throws ArgumentError TI.jetcoeffs!(Val(solution_rates!), args..., p, rv)
+
+    # The constructor or the threaded loop overwrites the coefficients
+    # at each order. Use the default method so the call is repeated as well.
     rv = TI.RetAlloc{Taylor1{Float64}}()
     push!(rv.v0, Taylor1(8))
     output = TI.NonDenseOutput()
     t = 0.01
-    for (f, p, expected) in ((local_rate!, sol, exp(t + t^2)), (local_cache!, rv, exp(t^2 / 2)))
+    for threaded in (false, true), (f, data, expected) in
+            ((local_rate!, sol, exp(t + t^2)), (local_cache!, rv, exp(t^2 / 2)))
+        p = (data, threaded)
         cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
             output, 0.0, [1.0], 100, 8, f, p)
         @test cache.parse_eqs === Val(false)

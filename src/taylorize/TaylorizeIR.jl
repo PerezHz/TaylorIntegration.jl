@@ -86,20 +86,25 @@ mutable struct Jet{T,S,N} <: TI.AbstractRetAlloc{Taylor1{T}}
     const parent::Union{Nothing,Jet{T,S,N}}
     # Number of temporary expansions in use when starting a threaded loop.
     nouter::Int
+    # Temporary expansions used by groups which have finished at order zero.
+    const finished::Vector{Tuple{Jet{T,S,N},Int}}
     workers::Union{Nothing,Vector{Worker}}
     # The scope inherited by the tasks is only compared for identity.
     worker_scope::Any
     in_step::Bool
 end
 
-function Jet(t::Taylor1{S}, rhs::Array{Taylor1{T}}, x::Taylor1{T} = t, parent = nothing) where {T,S}
+function Jet(
+    t::Taylor1{S}, rhs::Array{Taylor1{T},N}, x::Taylor1{T} = t, parent = nothing,
+) where {T,S,N}
     tmp = Taylor1{T}[]
     times = T === S ? tmp : Taylor1{S}[]
     complete = Pair{Taylor1{T},Bool}[]
     shifts = T === S ? complete : Pair{Taylor1{S},Bool}[]
     return Jet(
         order(t), tmp, times, 0, zero(x), rhs, nothing, Array[], Int[], 0, Base.IdSet{Array}(),
-        Array[], complete, shifts, rhs, rhs, Set{UInt}(), t, parent, 0, nothing, nothing, false,
+        Array[], complete, shifts, rhs, rhs, Set{UInt}(), t, parent, 0,
+        Tuple{Jet{T,S,N},Int}[], nothing, nothing, false,
     )
 end
 
@@ -204,6 +209,7 @@ known to all orders at the previous step.
 function reset!(j, t)
     j.time = t
     isempty(j.written) || empty!(j.written)
+    empty!(j.finished)
     empty!(j.captured)
     empty!(j.complete)
     j.shifts === j.complete || empty!(j.shifts)

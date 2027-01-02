@@ -322,7 +322,7 @@ function cached_update(ir, types)
             writable(j, dest) && throw(ArgumentError("Expected a separate destination"))
             entries = view(dest, $(indices...))
             for a in entries
-                check_output!(j, n, a, $(inputs...))
+                check_output!(j, n, a, nothing, $(inputs...))
             end
             TS.identity!(saved, t)
             $call === dest && isequal(saved.coeffs, t.coeffs) ||
@@ -338,27 +338,42 @@ function cached_update(ir, types)
 end
 
 """
-    check_output!(j, n, a, inputs...)
+    check_output!(j, n, a, source, inputs...)
 
 An expansion written at order zero must keep its coefficients throughout
 the step. Exclude the inputs, time, dependent variables, derivatives and
-previous destinations. Each group of iterations records its own destinations.
+previous destinations. When evaluating a Taylor solution, its expansion
+`source` must also be independent of the quantities changing at each order.
+Each group of iterations records its own destinations.
 """
-function check_output!(j::Jet{T,S,N}, n, a::Taylor1, inputs::Vararg{Taylor1,M}) where {T,S,N,M}
+function check_output!(
+    j::Jet{T,S,N}, n, a::Taylor1{U}, source::Union{Nothing,Taylor1{U}},
+    inputs::Vararg{Taylor1,M},
+) where {T,S,N,U,M}
     check_order(j, a)
     id = only(Base.dataids(a.coeffs))
-    overlaps(x) = Base.mightalias(a.coeffs, x.coeffs)
+    aliases(x) = Base.mightalias(a.coeffs, x.coeffs)
+    overlaps(x) = aliases(x) || (!isnothing(source) && Base.mightalias(source.coeffs, x.coeffs))
+    if (!isnothing(source) && aliases(source)) || any(aliases, inputs)
+        throw(ArgumentError("Expected independent Taylor expansions"))
+    end
     # A previous result must keep its coefficients. A constructor or an
     # arithmetic operation can also overwrite a temporary expansion at
     # the next order, even in a separate array.
     complete(j, a) && throw(ArgumentError("Expected a separate destination"))
-    root = j
-    while true
-        # Only the first n temporary expansions can have been used so
-        # far. In an enclosing loop the count can be different.
-        tmp = a isa Taylor1{T} ? root.tmp : root.times
+    function check_temporaries(group, n)
+        tmp = T === U ? group.tmp : group.times
         for i in 1:min(n, length(tmp))
             overlaps(tmp[i]) && throw(ArgumentError("Expected a separate destination"))
+        end
+    end
+    root = j
+    while true
+        # Inspect only the expansions used so far in this step. Other
+        # groups of the current loop may still be writing their entries.
+        check_temporaries(root, n)
+        for (group, count) in root.finished
+            check_temporaries(group, count)
         end
         isnothing(root.parent) && break
         root = root.parent
@@ -372,7 +387,7 @@ function check_output!(j::Jet{T,S,N}, n, a::Taylor1, inputs::Vararg{Taylor1,M}) 
     else
         shared = any(overlaps, state) || any(overlaps, rhs)
     end
-    if shared || overlaps(root.time) || any(overlaps, inputs)
+    if shared || aliases(root.time)
         throw(ArgumentError("Expected independent Taylor expansions"))
     end
     remember!(j, id)
@@ -381,6 +396,6 @@ end
 
 # Check for repeated writes within a group and between groups.
 @inline function remember!(j, id)
-    id in j.written && throw(ArgumentError("Repeated assignment at order zero"))
-    push!(j.written, id)
+    Base.in!(id, j.written) && throw(ArgumentError("Repeated assignment at order zero"))
+    return nothing
 end
