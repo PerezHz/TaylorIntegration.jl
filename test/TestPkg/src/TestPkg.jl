@@ -3,6 +3,7 @@ module TestPkg
 # __precompile__(false)
 
 using TaylorIntegration
+using TaylorIntegration: @taylorize_legacy as @taylorize
 # using BenchmarkTools
 using InteractiveUtils
 
@@ -17,7 +18,7 @@ include("equations.jl")
 
 module IR
 
-using TaylorIntegration.TaylorizeIR: @taylorize
+using TaylorIntegration
 
 include("equations.jl")
 

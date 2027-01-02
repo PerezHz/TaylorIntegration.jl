@@ -27,6 +27,7 @@ macro order_zero(f, i = nothing)
         R in (:Taylor1, :Vector, :Matrix) ||
             throw(ArgumentError("Expected Taylor1, Vector or Matrix"))
         return quote
+            TaylorizeIR.needs_complete(::typeof($(esc(op)))) = true
             @inline function (j::Jet)(k, n::Int, op::typeof($(esc(op))), args...)
                 return TaylorizeIR.at_order_zero(op, j, k, n, $R, args...)
             end
@@ -56,6 +57,9 @@ at order zero without using temporary expansions or arrays, and do
 nothing at higher orders. By default evaluate `f` at each order.
 """
 order_zero_only(f) = false
+
+# Both forms of @order_zero need their arguments at order zero.
+needs_complete(f) = order_zero_only(f)
 
 """
     is_coefficient(j, a)
@@ -172,8 +176,7 @@ for op in (:+, :-, :*, :/)
             for i in 1:j.degree
                 TS.identity!(c, a, i)
             end
-            known = U === T ? j.complete : j.shifts
-            push!(known, c => false)
+            push!(complete_expansions(j, c), c => false)
         end
         # Products, sums and differences of two expansions do not read
         # lower coefficients of their result. A later sum may reuse c.
@@ -295,8 +298,14 @@ for (sine, cosine, both, rule) in (
     (sinpi, cospi, sincospi, TS.sincospi!),
     (sinh, cosh, TS.sinhcosh, TS.sinhcosh!),
 )
+    @eval arithmetic(::typeof($both)) = true
     @eval @inline function (j::Jet)(
-        k, n::Int, f::Union{typeof($sine),typeof($cosine),typeof($both)}, a::Taylor1{T},
+        k, n::Int, f::Union{typeof($sine),typeof($cosine),typeof($both)}, a::Taylor1,
+    )
+        return complete_argument(j, k, n, false, f, a)
+    end
+    @eval @inline function complete_argument(
+        j::Jet, k, n, needed, f::Union{typeof($sine),typeof($cosine),typeof($both)}, a::Taylor1{T},
     ) where {T}
         if is_coefficient(j, a)
             c = temporary!(j, k, n+1)[0]
@@ -304,7 +313,16 @@ for (sine, cosine, both, rule) in (
         else
             check_order(j, a, k)
             s, c = temporary!(j, k, n+1, T), temporary!(j, k, n+2, T)
-            if T <: AbstractFloat
+            # A derivative of either component needs the following
+            # coefficient. Use the same two expansions at every order.
+            if needed && complete_at_zero(j, k, (a,))
+                if iszero(k)
+                    for i in eachindex(a)
+                        $rule(s, c, a, i)
+                    end
+                    push!(complete_expansions(j, s), s => false, c => false)
+                end
+            elseif T <: AbstractFloat
                 @inline $rule(s, c, a, k)
             else
                 $rule(s, c, a, k)
@@ -334,9 +352,14 @@ As in TaylorSeries, the quadrant affects only the constant term.
 end
 
 # In jet transport the sign depends on the constant term of the polynomial.
-@inline function (j::Jet)(k, n::Int, ::typeof(abs), a::Taylor1)
+@inline function (j::Jet)(k, n::Int, ::typeof(abs), a::Taylor1{T}) where {T}
     a0 = TS.constant_term(a[0])
-    a0 > 0 && return j(k, n, +, a)
+    if a0 > 0
+        # For these coefficients TaylorSeries returns a itself. A nested
+        # call to jetcoeffs! may subsequently change its coefficients.
+        (T <: Real || (T <: TaylorN && TS.numtype(a[0]) <: Real)) && return a, n
+        return j(k, n, +, a)
+    end
     a0 < 0 && return j(k, n, -, a)
     throw(DomainError(a0, "abs(x) is not differentiable at x = 0"))
 end

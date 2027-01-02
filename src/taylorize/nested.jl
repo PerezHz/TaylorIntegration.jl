@@ -1,18 +1,28 @@
 # This file is part of the TaylorIntegration.jl package; MIT licensed
 
+# In jet transport the coefficients of the time and the dependent
+# variables may have different types.
+@inline complete_expansions(j::Jet{T}, a::Taylor1) where {T} =
+    a isa Taylor1{T} ? j.complete : j.shifts
+
 """
     complete(j, a)
 
 Return `true` if all the Taylor coefficients of `a` are known at order zero.
 For an array, tuple or named tuple of parameters, check each entry.
 """
-@inline function complete(j::Jet{T}, a::Taylor1) where {T}
-    known = a isa Taylor1{T} ? j.complete : j.shifts
-    return a === j.time || any(p -> first(p) === a, known) ||
+@inline function complete(j::Jet, a::Taylor1)
+    return a === j.time || any(p -> first(p) === a, complete_expansions(j, a)) ||
         (!isnothing(j.parent) && complete(j.parent, a))
 end
 @inline complete(j, params::Union{Tuple,NamedTuple,AbstractArray}) =
     all(x -> complete(j, x), params)
+@inline function complete(j, a::Array{<:Taylor1})
+    # In a threaded loop another group may still be assigning entries
+    # of a shared array. Only inspect arrays local to this group.
+    isnothing(j.parent) || a in j.owned || return false
+    return all(i -> isassigned(a, i) && complete(j, a[i]), eachindex(a))
+end
 @inline complete(j, x) = isbits(x)
 
 """
@@ -22,33 +32,41 @@ Save the result of `f(args...)` in temporary expansions at order zero.
 All coefficients of the arguments must be known at that order. For
 an array restore the entries at each order, as in a delayed evaluation.
 """
-function at_order_zero(f::F, j::Jet{T}, k, n, ::Type{Taylor1}, args...) where {F,T}
-    c = temporary!(j, k, n+1)
+function at_order_zero(
+    f::F, j::Jet{T,S}, k, n, ::Type{Taylor1}, args::Vararg{Any,N},
+) where {F,T,S,N}
+    U = T !== S && Base.promote_op(f, map(typeof, args)...) === Taylor1{S} ? S : T
+    # The result can be one of the arguments. Keep the reference so that
+    # a subsequent call to jetcoeffs! can update its coefficients.
+    saved = workspace!(j, k, (), Taylor1{U})
     if iszero(k)
         complete(j, args) || throw(ArgumentError("Expected complete Taylor expansions"))
-        a = f(args...)::Taylor1{T}
+        a = f(args...)::Taylor1{U}
         check_order(j, a)
-        TS.identity!(c, a)
-        push!(j.complete, c => false)
+        saved[] = a
+        push!(complete_expansions(j, a), a => false)
     end
-    return c, n+1
+    return saved[], n
 end
 
-function at_order_zero(f::F, j::Jet{T}, k, n, ::Type{R}, args...) where {F,T,R<:Array}
+function at_order_zero(
+    f::F, j::Jet{T,S}, k, n, ::Type{R}, args::Vararg{Any,N},
+) where {F,T,S,R<:Array,N}
+    U = T !== S && Base.promote_op(f, map(typeof, args)...) === R{Taylor1{S}} ? S : T
     if iszero(k)
         complete(j, args) || throw(ArgumentError("Expected complete Taylor expansions"))
-        a = f(args...)::R{Taylor1{T}}
-        result = workspace!(j, k, size(a))
+        a = f(args...)::R{Taylor1{U}}
+        result = workspace!(j, k, size(a), eltype(a))
     else
         j.used += 1
-        result = j.arrays[j.used]::R{Taylor1{T}}
+        result = j.arrays[j.used]::R{Taylor1{U}}
     end
     for i in eachindex(result)
-        c = temporary!(j, k, n+i)
+        c = temporary!(j, k, n+i, U)
         if iszero(k)
             check_order(j, a[i])
             TS.identity!(c, a[i])
-            push!(j.complete, c => false)
+            push!(complete_expansions(j, c), c => false)
         end
         result[i] = c
     end

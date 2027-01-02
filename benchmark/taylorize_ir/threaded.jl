@@ -3,8 +3,12 @@
 using TaylorIntegration, BenchmarkTools, Printf
 const TI = TaylorIntegration
 
+module Parsed
+import TaylorIntegration: @taylorize_legacy as @taylorize
+end
+
 # Use the same equations for the two macros and for the default method.
-for (name, mod) in ((:parsed!, TI), (:threaded!, TI.TaylorizeIR))
+for (name, mod) in ((:parsed!, Parsed), (:threaded!, TI))
     @eval $mod.@taylorize function $name(dx, x, p, t)
         Threads.@threads for i in eachindex(x)
             dx[i] = sin(x[i]) * cos(x[i] + t) - x[i]^2

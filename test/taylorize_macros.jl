@@ -1,15 +1,19 @@
 # This file is part of the TaylorIntegration.jl package; MIT licensed
 
-module TestTaylorize
+module TestTaylorizeLegacy
+
+using TaylorIntegration: @taylorize_legacy as @taylorize
 
 include("taylorize.jl")
 
 end
 
-module TestTaylorizeIRExamples
+module TestTaylorize
 
 using TaylorIntegration
-using TaylorIntegration.TaylorizeIR: @taylorize
+using Test
+
+@test var"@taylorize" === TaylorIntegration.TaylorizeIR.var"@taylorize"
 
 include("taylorize.jl")
 

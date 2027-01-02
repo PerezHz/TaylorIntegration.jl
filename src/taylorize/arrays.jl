@@ -243,8 +243,10 @@ end
 Store `v` in `a[I...]` and return `a` and the updated `n`. For a real number
 use a constant Taylor expansion of the same order as the dependent variables.
 """
-@inline function store!(j::Jet{T}, k, n, a, v, I::Vararg{Any,N}) where {T,N}
-    if v isa Number && !(v isa Taylor1{T})
+@inline function store!(j::Jet, k, n, a, v, I::Vararg{Any,N}) where {N}
+    # An array of functions of time can have a different coefficient
+    # type from the dependent variables. Keep references to its entries.
+    if v isa Number && !(v isa eltype(a))
         v, n = expansion!(j, k, n, v)
     end
     return setindex!(a, v, I...), n
@@ -292,14 +294,34 @@ end
     j(k, n, fill, v, dims...)
 
 """
+    (j::Jet)(k, n, Base.vect, a, rest...)
+
+Construct a vector of Taylor expansions in a temporary array. Restore
+the entries at each order. In particular, both entries of `[a, a]`
+refer to the same expansion.
+"""
+@inline function (j::Jet{T,S})(
+    k, n::Int, ::typeof(Base.vect), a::Taylor1{U}, rest::Vararg{Taylor1{U},N},
+) where {T,S,U<:Union{T,S},N}
+    v = workspace!(j, k, (N + 1,), typeof(a))
+    v[1] = a
+    for i in eachindex(rest)
+        v[i+1] = rest[i]
+    end
+    return (; workspace = v, n)
+end
+
+"""
     (j::Jet)(k, n, copy, a)
     (j::Jet)(k, n, getindex, a, I...)
 
 Copy the entries of `a` or a slice of `a` to a temporary array. For a
 single element return the corresponding expansion directly.
 """
-@inline function (j::Jet{T})(k, n::Int, ::typeof(copy), a::AbstractArray{Taylor1{T}}) where {T}
-    return (; workspace = copyto!(workspace!(j, k, size(a)), a), n)
+@inline function (j::Jet{T,S})(
+    k, n::Int, ::typeof(copy), a::AbstractArray{Taylor1{U}},
+) where {T,S,U<:Union{T,S}}
+    return (; workspace = copyto!(workspace!(j, k, size(a), eltype(a)), a), n)
 end
 
 @inline function (j::Jet{T})(
@@ -435,17 +457,21 @@ end
 
 Compute the coefficient of order `k` of each entry of `a * b`. Reserve
 one Taylor expansion per entry and accumulate the products as in
-`TaylorSeries.matmul!`.
+`TaylorSeries.matmul!`. If one factor is constant, only the coefficient
+of order `k` of the other factor is needed.
 """
 function (j::Jet{T})(
-    k, n::Int, ::typeof(*), a::Matrix{Taylor1{T}}, b::VecOrMat{Taylor1{T}},
+    k, n::Int, ::typeof(*),
+    a::Union{Matrix{T},Matrix{Taylor1{T}}},
+    b::Union{VecOrMat{T},VecOrMat{Taylor1{T}}},
 ) where {T<:AbstractFloat}
+    eltype(a) === T && eltype(b) === T && return (a * b, n)
     size(a, 2) == size(b, 1) || throw(DimensionMismatch("Inconsistent matrix dimensions"))
     for x in a
-        check_order(j, x, k)
+        x isa Taylor1 && check_order(j, x, k)
     end
     for x in b
-        check_order(j, x, k)
+        x isa Taylor1 && check_order(j, x, k)
     end
     c = workspace!(j, k, (size(a, 1), Base.tail(size(b))...))
     for col in axes(c, 2), row in axes(c, 1)
@@ -453,7 +479,14 @@ function (j::Jet{T})(
         z = temporary!(j, k, n)
         z[k] = zero(T)
         @inbounds for l in axes(a, 2)
-            TS.muladd!(z, a[row, l], b[l, col], k)
+            x, y = a[row, l], b[l, col]
+            if x isa T
+                z[k] += x * y[k]
+            elseif y isa T
+                z[k] += x[k] * y
+            else
+                TS.muladd!(z, x, y, k)
+            end
         end
         c[row, col] = z
     end

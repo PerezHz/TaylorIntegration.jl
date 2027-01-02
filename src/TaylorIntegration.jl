@@ -40,32 +40,61 @@ include("common.jl")
     return nothing
 end
 
+# The orders of a, b and dx have been checked in coefficients!. The
+# coefficient of order k-1 is the k-th entry of the array of coefficients.
+@inline function solcoeff!(
+    a::Taylor1{T}, b::Taylor1{T}, k::Int, dx::Taylor1{T},
+) where {T<:TaylorSeries.NumberNotSeries}
+    @inbounds begin
+        v = b.coeffs[k]
+        a.coeffs[k+1] = v / k
+        dx.coeffs[k] = v
+    end
+    return nothing
+end
+
+"""
+    solcoeff!(dest, src, k, deriv)
+
+Divide the coefficients in `src` by `k` and store them in `dest`.
+When `deriv` is supplied, save the coefficients of the derivative in
+the same loop.
+"""
+@inline function solcoeff!(dest::AbstractVector, src::AbstractVector, k::Int, deriv)
+    # The equations may return a polynomial of a different order.
+    indices = isnothing(deriv) ? eachindex(dest, src) : eachindex(dest, src, deriv)
+    @inbounds for i in indices
+        dest[i] = src[i] / k
+        isnothing(deriv) || (deriv[i] = src[i])
+    end
+    return nothing
+end
+
 @inline function solcoeff!(
     res::Taylor1{Taylor1{T}},
     a::Taylor1{Taylor1{T}},
     k::Int,
+    dx = nothing,
 ) where {T<:TaylorSeries.NumberNotSeriesN}
-    # The equations may return a polynomial of a different order.
-    dest, src = res[k].coeffs, a[k-1].coeffs
-    for i in eachindex(dest, src)
-        @inbounds dest[i] = src[i] / k
-    end
-    return nothing
+    deriv = isnothing(dx) ? nothing : dx[k-1].coeffs
+    return solcoeff!(res[k].coeffs, a[k-1].coeffs, k, deriv)
 end
 
 @inline function solcoeff!(
     res::Taylor1{TaylorN{T}},
     a::Taylor1{TaylorN{T}},
     k::Int,
+    dx = nothing,
 ) where {T<:TaylorSeries.NumberNotSeries}
-    @inbounds for l in eachindex(a[k-1])
-        for m in eachindex(a[k-1][l])
-            res[k][l][m] = a[k-1][l][m] / k
-        end
+    dest, src = res[k], a[k-1]
+    for l in eachindex(src)
+        deriv = isnothing(dx) ? nothing : dx[k-1][l].coeffs
+        solcoeff!(dest[l].coeffs, src[l].coeffs, k, deriv)
     end
     return nothing
 end
 
 include("taylorize/TaylorizeIR.jl")
+using .TaylorizeIR: @taylorize
 
 end #module

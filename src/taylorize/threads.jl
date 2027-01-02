@@ -4,9 +4,10 @@
     order_zero_loop(body, i)
 
 Check whether the loop in `body(i)` consists of a single
-call to a function with an `order_zero_only` rule. The arguments can
-include values captured by the loop, the loop index and entries of a
-vector of indices. In all other cases evaluate the loop at every order.
+call with an `order_zero_only` rule or an evaluation of a Taylor solution.
+The arguments can include values captured by the loop, the loop index
+and entries of a vector of indices. In all other cases evaluate the loop
+at every order.
 """
 function order_zero_loop end
 
@@ -42,7 +43,8 @@ function order_zero_loop end
     # The first getindex reads the loop index. Require the call and
     # the following iterate to be in the same block, without branches.
     iterator = index = target = nothing
-    captures = Dict{Variable,QuoteNode}()
+    captures = Dict{Variable,Union{Nothing,QuoteNode}}()
+    update = false
     bounds = true
     for (v, st) in ir
         if isnothing(index)
@@ -54,6 +56,7 @@ function order_zero_loop end
             op[1] === GlobalRef(Base, :getindex) || continue
             length(op) == 3 && op[2] === range && iterator isa Variable || return no
             index = v
+            captures[v] = nothing
             continue
         end
         IRTools.block(ir, index) == IRTools.block(ir, v) || return no
@@ -63,19 +66,41 @@ function order_zero_loop end
             op[1] === GlobalRef(Base, :iterate) && length(op) == 3 &&
                 op[2] === iterator || return no
             # An empty loop need not resolve the name of the function.
-            return :(!isempty($indices) && order_zero_only($target) && $bounds)
+            return :(!isempty($indices) && (order_zero_only($target) || $update) && $bounds)
         elseif op[1] === GlobalRef(Core, :getfield) && length(op) == 3 &&
                 op[2] === self && op[3] isa QuoteNode
             captures[v] = op[3]
         elseif op[1] === GlobalRef(Base, :getindex) && length(op) == 3 &&
                 op[3] === index && haskey(captures, op[2])
             field = captures[op[2]]
+            field isa QuoteNode || return no
+            captures[v] = nothing
             hasfield(F, field.value) && fieldtype(F, field.value) === Vector{Int} || return no
             # An index vector may have been resized since order zero.
             a = :(getfield(args[1], $field))
             bounds = :($bounds && checkbounds(Bool, $a, $indices))
         elseif op[1] isa GlobalRef
             target = op[1]
+            # Only the types are needed. Avoid copying the captured
+            # arrays and the other fields of the buffer at each order.
+            if length(op) >= 4 && all(x -> haskey(captures, x), op[2:end])
+                types = map(op[2:end]) do x
+                    field = captures[x]
+                    isnothing(field) ? Int : fieldtype(F, field.value)
+                end
+                # An optional buffer can be captured with its declared
+                # type. Skip the loop only when the buffer is present.
+                B = first(types)
+                if Nothing <: B && isconcretetype(Base.nonnothingtype(B))
+                    types[1] = Base.nonnothingtype(B)
+                    present = :(getfield(args[1], $(captures[op[2]])) !== nothing)
+                else
+                    present = true
+                end
+                if all(isconcretetype, types)
+                    update = :($present && solution_update($target, $(Tuple{types...})))
+                end
+            end
         else
             return no
         end
@@ -155,6 +180,12 @@ function with_workers(f::F, j) where {F}
             for worker in workers
                 task = worker.task
                 isnothing(task) && continue
+                # The last loop has already finished. Give the worker
+                # time to return before yielding the calling task.
+                for _ in 1:256
+                    istaskdone(task) && break
+                    GC.safepoint()
+                end
                 # Failed tasks are reported by the threaded loop.
                 istaskdone(task) || wait(task)
                 @atomic worker.ready = false
@@ -182,6 +213,7 @@ function (j::Jet)(k, n::Int, run::typeof(Threads.threading_run), body::F, static
         skip && return nothing, n
         return @noinline j(k, n, body, 1)
     end
+    iszero(k) && (j.nouter = n)
     tasks = workspace!(j, k, (nt,), Tuple{typeof(j),NTuple{3,Int}})
     function group(i)
         if iszero(k) && !isassigned(tasks, i)
@@ -211,7 +243,14 @@ function (j::Jet)(k, n::Int, run::typeof(Threads.threading_run), body::F, static
     # A delayed evaluation after the loop may need expansions constructed
     # inside it. Collect them only after all the groups have finished.
     if iszero(k)
-        for (local_jet, _) in tasks
+        for (local_jet, count) in tasks
+            # A later call may use an entry of a temporary array as its
+            # destination, also when the entry came from a nested loop.
+            iszero(count[1]) || push!(j.finished, (local_jet, count[1]))
+            append!(j.finished, local_jet.finished)
+            for id in local_jet.written
+                remember!(j, id)
+            end
             append!(j.complete, local_jet.complete)
             j.shifts === j.complete || append!(j.shifts, local_jet.shifts)
         end

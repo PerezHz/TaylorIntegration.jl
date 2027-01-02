@@ -3,10 +3,11 @@
 module TestTaylorizeIR
 
 using TaylorIntegration
-using TaylorIntegration.TaylorizeIR: @taylorize, @order_zero
+using TaylorIntegration.TaylorizeIR: @order_zero
 using Test
 
 const TI = TaylorIntegration
+const TS = TI.TaylorSeries
 
 # Compare the coefficients with those obtained without parsing the equations.
 # The last coefficient of each derivative is not computed by jetcoeffs!.
@@ -40,6 +41,13 @@ end
 @taylorize scalar(x, f, t) = f(x)
 @taylorize decay(x, p, t; rate = 2) = -rate * x
 
+# Only the method for a system of ODEs uses @taylorize.
+growth(x, a, t) = a * x
+@taylorize function growth(dx, x, a, t)
+    dx[1] = a * x[1]
+    return nothing
+end
+
 force(q::Taylor1) = -sin(q)
 
 function pendulum!(dx, x, n, i)
@@ -68,6 +76,12 @@ end
 @testset "Scalar equations and systems of ODEs" begin
     @test occursin("Riccati equation", string(@doc riccati))
     @test occursin("independent pendula", string(@doc pendula!))
+    for t in (0.0, 0.0:0.1:1.0)
+        cache = @test_logs TI.init_cache(Val(false), t, 1.0, 100, 16, growth, 0.5)
+        @test cache.parse_eqs === Val(false)
+        cache = @test_logs TI.init_cache(Val(false), t, [1.0], 100, 16, growth, 0.5)
+        @test cache.parse_eqs === Val(true)
+    end
     check_coefficients(decay, 0.25, nothing, 12)
     for T in (Float32, Float64)
         x0 = T[0.6, 1.2, 0.1, -0.5]
@@ -307,6 +321,14 @@ end
     return nothing
 end
 
+@taylorize function repeated_time!(dx, x, p, t)
+    a = [t, t]
+    a[1] = t
+    dx[1] = a[1] === a[2] ? t : -t
+    dx[2] = order(a[1]) * a[1]
+    return nothing
+end
+
 @taylorize function matrix_product!(dx, x, p, t)
     a = p[1] .+ t
     b = t .* p[2]
@@ -315,16 +337,27 @@ end
     return nothing
 end
 
+@taylorize function mixed_products!(dx, x, p, t)
+    a, b, c, v = p
+    m = a * (t .* b) + (a .+ t) * b
+    dx .= m * v .+ c * x
+    return nothing
+end
+
 @testset "Temporary arrays" begin
     x0 = [0.2, -0.7, -0.1, 0.9]
     check_coefficients(phases!, x0, nothing, 12)
     check_coefficients(slices!, x0, nothing, 12)
     check_coefficients(coupled!, x0, 2, 12)
+    # The entries still refer to the real time after the assignment.
+    check_coefficients(repeated_time!, ComplexF64[1 + im, 0], nothing, 8; t0 = 0.0)
     for T in (Float32, Float64)
         a = T[1 2 3; -1 0 1]
         b = T[1 2; 0 1; 2 -1]
         x = T[0.25, 0.5]
         j = check_coefficients(matrix_product!, x, (a, b), 8)
+        check_coefficients(mixed_products!, x, (a, b, a * b, x), 8)
+        @test j(0, 0, *, a, b) == (a * b, 0)
         t = Taylor1(T, 8)
         @test_throws DimensionMismatch j(0, 0, +, a .+ t, a[:, 1:1] .+ t)
         args = TI.init_expansions(zero(T), x, 8)
@@ -355,6 +388,10 @@ TI.@taylorize function oscillator!(dx, x, p, t)
     return nothing
 end
 
+pair(a) = [a, a]
+same_value(a) = identity(a)
+scale(a) = constant_term(a) * a
+
 @taylorize function delayed!(dx, x, p, t)
     rv, delay = p
     u = Taylor1(TI.TaylorSeries.numtype(t), order(t))
@@ -362,10 +399,18 @@ end
     b = [Taylor1(constant_term(dx[i]), order(t)) for i in eachindex(x)]
     before = a[1] + 1
     alias = a[1]
+    # These calls must also preserve the references when their results
+    # are used as arguments of another function.
+    u1 = identity(a[1])
+    u2 = same_value(a[2])
+    # Only for a positive constant term does abs return a[2] itself.
+    v = abs(a[2])
+    # Both entries must see the coefficients computed by jetcoeffs!.
+    saved = pair(a[1])
     TI.jetcoeffs!(Val(oscillator!), t, a, b, nothing, rv)
     y = evaluate(a, u - delay)
-    dx[1] = y[1] + before
-    dx[2] = alias + b[2] + y[2]
+    dx[1] = y[1] + before + saved[1] + scale(u1) + v
+    dx[2] = alias + b[2] + y[2] + saved[2] + scale(u2)
     return nothing
 end
 
@@ -381,8 +426,9 @@ end
     x0 = [0.25, 0.5]
     args = TI.init_expansions(0.0, x0, 12)
     inner = TI._allocate_jetcoeffs!(Val(oscillator!), args..., nothing)
+    @test inner isa TI.TaylorizeIR.Jet
     rv = check_coefficients(delayed!, x0, (inner, 0.25), 12)
-    for t0 in (0.5, -0.25)
+    for t0 in (0.5, -0.25, -0.75)
         check_coefficients(delayed!, x0 .+ t0, (inner, 0.5), 12; t0, rv)
     end
     @test_throws ArgumentError TI._allocate_jetcoeffs!(Val(aliased!), args..., inner)
@@ -497,16 +543,32 @@ end
     return nothing
 end
 
+# The number of dimensions of the result depends on an optional argument.
+select_rates(a, ::Nothing) = a
+select_rates(a, rates) = rates
+
+@taylorize function selected_rates!(dx, x, p, t)
+    rates = select_rates(p.calls, p.rates)
+    scale = typeof(rates) === Matrix{Int} ? 0.5 : 1.0
+    Threads.@threads for i in eachindex(x)
+        dx[i] = (scale * rates[i]) * x[i]
+    end
+    return nothing
+end
+
 @testset "Optional parameters in a local function" begin
     x0 = [0.25, 0.5]
     p = ThreadedRates([1.0, 2.0], [1, 2], zeros(Int, 2, 2))
-    rv = check_coefficients(captured_rates!, x0, p, 8; threaded = true)
-    arrays = copy(rv.arrays)
-    for rates in (nothing, [2.0, 3.0])
-        p.rates = rates
-        check_coefficients(captured_rates!, x0, p, 8; rv, threaded = true)
-        @test length(arrays) == length(rv.arrays)
-        @test all(a === b for (a, b) in zip(arrays, rv.arrays))
+    for f in (captured_rates!, selected_rates!)
+        fill!(p.calls, 3)
+        rv = check_coefficients(f, x0, p, 8; threaded = true)
+        arrays = copy(rv.arrays)
+        for rates in (nothing, [2.0, 3.0])
+            p.rates = rates
+            check_coefficients(f, x0, p, 8; rv, threaded = true)
+            @test length(arrays) == length(rv.arrays)
+            @test all(a === b for (a, b) in zip(arrays, rv.arrays))
+        end
     end
 end
 
@@ -665,6 +727,403 @@ end
     end
 end
 
+function time_slope(a)
+    c = zero(a)
+    for k in eachindex(c)
+        TI.TaylorSeries.differentiate!(c, a, k)
+    end
+    return c
+end
+
+rotation(t) = [cos(t) -sin(t); sin(t) cos(t)]
+const frequency = 2.0
+const variable_frequency = Ref(2.0)
+const global_rates = ThreadedRates([2.0], [1], zeros(Int, 1, 1))
+fixed_rate(t) = [frequency * t]
+variable_rate(t) = [variable_frequency[] * t]
+global_rate(t) = [global_rates.rates[1] * t]
+
+negate(a) = -a
+scale(a, b) = a * b
+components(a) = [sin(a), cos(a)]
+const cos_pi = cospi
+
+@taylorize function driven!(dx, x, p, t)
+    a = components(t)
+    dx[1] = negate(t * t) + negate(sin(t)) + a[1] * x[1]
+    dx[2] = negate(2 * sin(t)) + scale(cos(t), x[2]) + a[2]
+    # Call a function of Base.Math both directly and through a constant.
+    dx[3] = sinpi(p * t) + cos_pi(p * t)
+    s, c = Base.sincospi(p * t)
+    dx[4] = s - c
+    sh, ch = TS.sinhcosh(p * t)
+    dx[5] = sh + ch
+    return nothing
+end
+
+@taylorize function forced!(dx, x, p, t)
+    dx[1] = time_slope(2 * sin(t)) + time_slope(t^2)
+    dx[2] = time_slope(rotation(t)[1, 2])
+    return nothing
+end
+
+wrapped_slope(a) = time_slope(a)
+wave(t) = 2 * sin(t)
+qualified_wave(t) = Base.sinpi(frequency * t)
+
+@taylorize function waves!(dx, x, p, t)
+    dx[1] = time_slope(2 * sin(t)) - x[1]
+    dx[2] = time_slope(wave(t)) - x[2]
+    dx[3] = time_slope(rotation(t)[1, 2]) + time_derivative(wave(t)) - x[3]
+    dx[4] = time_slope(time_matrix(t)[1, 2]) - x[4]
+    dx[5] = time_slope(sinpi(frequency * t)) - x[5]
+    dx[6] = time_slope(Base.sinpi(frequency * t)) - x[6]
+    # Only the second component needs all the coefficients at order zero.
+    s, c = sincospi(frequency * t)
+    dx[7] = s + time_slope(c) - x[7]
+    dx[8] = time_slope(qualified_wave(t)) - x[8]
+    return nothing
+end
+
+@taylorize function time_arguments!(dx, x, p, t)
+    a = sin(t)
+    dx[1] = negate(a) + wrapped_slope(a)
+    dx[2] = time_derivative(t * t) + time_slope(fixed_rate(t)[1])
+    dx[3] = inv(rotation(t))[1, 1]
+    return nothing
+end
+
+row(a, i) = [a[i] -a[i]]
+replace_first!(a) = (a[1] = a[2]; a)
+changed_row(a) = [replace_first!(a)[1] + 1 a[2] + 1]
+
+@taylorize function rows!(dx, x, p, t)
+    a = similar(x)
+    a[1] = t
+    dx[1] = row(a, 1)[1]
+    a[2] = Taylor1(3.0, order(t))
+    m = changed_row(a)
+    dx[2] = a[1] + m[1]
+    return nothing
+end
+
+@taylorize function shared_array!(dx, x, p, t)
+    a = similar(x)
+    a[1] = t
+    b = same_value(a)
+    b[1] = x[1]
+    dx[1] = a[1]
+    return nothing
+end
+
+@testset "Functions of the time evaluated at order zero" begin
+    # Ordinary calls use only the current coefficient and do not allocate.
+    check_coefficients(driven!, [1.0, 2.0, 0.0, 0.0, 0.0], 0.35, 28; t0 = 0.25)
+    args = TI.init_expansions(0.0, [0.0, 0.0], 8)
+    rv = TI._allocate_jetcoeffs!(Val(forced!), args..., nothing)
+    system = TI.init_expansions(0.0, zeros(3), 8)
+    shared = TI._allocate_jetcoeffs!(Val(time_arguments!), system..., nothing)
+    # Check constants defined in the module of the equations. A constant
+    # reference can still hold a different value at each order.
+    j = TI.TaylorizeIR.Jet(args[1], args[3])
+    a, n = TI.TaylorizeIR.complete_argument(j, 0, 0, true, fixed_rate, args[1])
+    b, n = TI.TaylorizeIR.complete_argument(j, 0, n, true, variable_rate, args[1])
+    c, _ = TI.TaylorizeIR.complete_argument(j, 0, n, true, global_rate, args[1])
+    @test TI.TaylorizeIR.complete(j, a)
+    @test !TI.TaylorizeIR.complete(j, b)
+    @test !TI.TaylorizeIR.complete(j, c)
+    # Replacing an entry must leave the original references for the next order.
+    j = TI.TaylorizeIR.Jet(args[1], args[3])
+    v, _ = TI.TaylorizeIR.complete_argument(j, 0, 0, true, pair, args[1])
+    v[1] = zero(args[1])
+    j.used = 0
+    v, _ = TI.TaylorizeIR.complete_argument(j, 1, 0, true, pair, args[1])
+    @test v[1] === v[2] === args[1]
+    for t0 in (0.0, 0.25)
+        t, x, dx = TI.init_expansions(t0, [0.0, 0.0], 8)
+        TI.jetcoeffs!(Val(forced!), t, x, dx, nothing, rv)
+        @test x[1] ≈ 2 * (sin(t) - sin(t0)) + t^2 - t0^2
+        @test x[2] ≈ sin(t0) - sin(t)
+        @test_throws ArgumentError rv(0, 0, time_slope, x[2])
+        t, x, dx = TI.init_expansions(t0, zeros(3), 8)
+        TI.jetcoeffs!(Val(time_arguments!), t, x, dx, nothing, shared)
+        @test x[1] ≈ cos(t) - cos(t0) + sin(t) - sin(t0)
+        @test x[2] ≈ t^2 - t0^2 + frequency * (t - t0)
+        @test x[3] ≈ sin(t) - sin(t0)
+    end
+    # Keeping a copy of the result of same_value would lose the assignment.
+    check_coefficients(shared_array!, [1.0], nothing, 8)
+    # The first call reads only the assigned entry. The second changes it
+    # through another function at each order.
+    t, x, dx = TI.init_expansions(0.0, [0.0, 0.0], 8)
+    rv = TI._allocate_jetcoeffs!(Val(rows!), t, x, dx, nothing)
+    TI.jetcoeffs!(Val(rows!), t, x, dx, nothing, rv)
+    @test x == [t^2 / 2, 7t]
+end
+
+@testset "Derivatives of functions of time" begin
+    # The time can have real coefficients even when the initial
+    # conditions are complex numbers or Taylor polynomials.
+    u = only(variables(JetSpace(order = 2, variables = [:u])))
+    for q in (1.0, 1.0 + im, 1.0 + u, 1.0 + Taylor1(4))
+        x0 = fill(q, 8)
+        cache = TI.init_cache(TI.NonDenseOutput(), 0.0, x0, 10, 8, waves!)
+        @test cache.parse_eqs === Val(true)
+        @test cache.rv isa TI.TaylorizeIR.Jet
+        for t0 in (0.0, 0.25)
+            args = TI.init_expansions(t0, x0, 8)
+            ref = TI.init_expansions(t0, x0, 8)
+            TI.jetcoeffs!(Val(waves!), args..., nothing, cache.rv)
+            TI.jetcoeffs!(waves!, ref..., similar(ref[2]), nothing)
+            @test args[2] ≈ ref[2]
+            @test all(args[3][i][k] ≈ ref[3][i][k] for i in eachindex(x0) for k in 0:7)
+        end
+    end
+end
+
+const rate_calls = Ref(0)
+
+function rate_coefficients!(t, rv)
+    rate_calls[] += 1
+    TI.TaylorSeries.identity!(rv.v0[1], t)
+    return nothing
+end
+
+function cached_rate!(rates, i, t, ::Taylor1, rv)
+    rate_coefficients!(t, rv)
+    for k in eachindex(rates[i])
+        rates[i][k] = rv.v0[1][k]
+    end
+    return rates
+end
+
+@taylorize function cached_growth!(dx, x, p, t)
+    rates = cached_rate!(p.rates, 1, sin(t + 0.5), x[1], p.rv)
+    dx[1] = rates[1] * x[1]
+    return nothing
+end
+
+@taylorize function cached_pair!(dx, x, p, t)
+    cached_rate!(p.rates, 1, t, x[1], p.rv)
+    cached_rate!(p.rates, 2, sin(t), x[1], p.rv)
+    dx[1] = time_slope(p.rates[1]) + time_slope(p.rates[2])
+    return nothing
+end
+
+function cached_column!(rates, i, t, rv)
+    rate_coefficients!(t, rv)
+    for j in axes(rates, 1)
+        for k in eachindex(rates[j, i])
+            rates[j, i][k] = rv.v0[1][k]
+        end
+    end
+    return rates
+end
+
+function cached_axis!(rates, t, rv)
+    rate_coefficients!(t, rv)
+    for i in axes(rates, 1)
+        for k in eachindex(rates[i])
+            rates[i][k] = rv.v0[1][k]
+        end
+    end
+    return rates
+end
+
+function cached_constant!(rates, i, t, rv)
+    rate_coefficients!(t, rv)
+    for k in eachindex(rates[i])
+        rates[i][k] = rv.v0[1][k]
+        break
+    end
+    return rates
+end
+
+@testset "Taylor coefficients computed with RetAlloc" begin
+    degree = 8
+    t, x, dx = TI.init_expansions(0.0, [1.0], degree)
+    p = (; rates = [zero(t)], rv = TI.RetAlloc{typeof(t)}())
+    push!(p.rv.v0, zero(t))
+    rv = TI._allocate_jetcoeffs!(Val(cached_growth!), t, x, dx, p)
+    for t0 in (0.0, 0.25)
+        t, x, dx = TI.init_expansions(t0, [1.0], degree)
+        rate_calls[] = 0
+        TI.jetcoeffs!(Val(cached_growth!), t, x, dx, p, rv)
+        @test rate_calls[] == 1
+        @test p.rates[1] == sin(t + 0.5)
+        @test x[1] ≈ exp(cos(t0 + 0.5) - cos(t + 0.5))
+        # The dependent variable is not known to all orders.
+        @test_throws ArgumentError rv(0, 0, cached_rate!, p.rates, 1, x[1], t, p.rv)
+        @test_throws ArgumentError rv(0, 0, cached_rate!, [t], 1, t, x[1], p.rv)
+        @test_throws ArgumentError rv(0, 0, cached_rate!, x, 1, t, zero(t), p.rv)
+        @test_throws ArgumentError rv(0, 0, cached_rate!, dx, 1, t, zero(t), p.rv)
+        @test_throws ArgumentError rv(0, 0, cached_rate!, p.rates, 1, t, x[1], p.rv)
+    end
+
+    # Each call writes one expansion. Both are available for differentiation.
+    push!(p.rates, zero(t))
+    rv = TI._allocate_jetcoeffs!(Val(cached_pair!), t, x, dx, p)
+    for t0 in (0.0, 0.25)
+        t, x, dx = TI.init_expansions(t0, [1.0], degree)
+        rate_calls[] = 0
+        TI.jetcoeffs!(Val(cached_pair!), t, x, dx, p, rv)
+        @test rate_calls[] == 2
+        @test x[1] ≈ 1 + t - t0 + sin(t) - sin(t0)
+    end
+
+    j = TI.TaylorizeIR.Jet(t, dx)
+    a = [zero(t) for i in 1:2, l in 1:2]
+    j(0, 0, cached_column!, a, 1, t, p.rv)
+    @test TI.TaylorizeIR.complete(j, a[:, 1])
+    @test !any(c -> TI.TaylorizeIR.complete(j, c), a[:, 2])
+    j(0, 0, cached_column!, a, 2, t, p.rv)
+    @test TI.TaylorizeIR.complete(j, a)
+    @test_throws ArgumentError j(0, 0, cached_column!, a, 1, t, p.rv)
+
+    # With linear indexing this loop only writes the first column.
+    a = [zero(t) for i in 1:2, l in 1:2]
+    j(0, 0, cached_axis!, a, t, p.rv)
+    @test TI.TaylorizeIR.complete(j, a[:, 1])
+    @test !any(c -> TI.TaylorizeIR.complete(j, c), a[:, 2])
+    j(0, 0, cached_column!, a, 2, t, p.rv)
+    @test TI.TaylorizeIR.complete(j, a)
+
+    # A single assignment leaves the higher coefficients unknown.
+    b = [zero(t), t]
+    j(0, 0, cached_constant!, b, 1, t, p.rv)
+    @test b[1] == constant_term(t)
+    @test !TI.TaylorizeIR.complete(j, b[1])
+    @test_throws ArgumentError j(0, 0, cached_rate!, b, 2, t, x[1], p.rv)
+    b[2] = b[1]
+    @test_throws ArgumentError j(0, 0, cached_rate!, b, 2, t, x[1], p.rv)
+
+    # An operation will write the next coefficient of its result even
+    # if another function has stored the expansion in a separate array.
+    c, n = j(0, 0, *, x[1], x[1])
+    @test !TI.TaylorizeIR.complete(j, c)
+    @test_throws ArgumentError j(0, n, cached_rate!, [c], 1, t, x[1], p.rv)
+    j.nouter = n
+    group = TI.TaylorizeIR.Jet(t, dx, t, j)
+    @test_throws ArgumentError group(0, 0, cached_rate!, [c], 1, t, x[1], p.rv)
+end
+
+# Obtain the Taylor coefficients at t0 from those at the beginning of the step.
+function shift_rate!(y, p, t0)
+    a, b = y.coeffs, p.coeffs
+    fill!(a, 0.0)
+    for k in reverse(eachindex(b))
+        for j in lastindex(a):-1:2
+            a[j] = a[j-1] + t0 * a[j]
+        end
+        a[1] = b[k] + t0 * a[1]
+    end
+    return nothing
+end
+
+function update_rate!(p, ind, t0, i)
+    shift_rate!(p.rates[i], p.sol.p[ind, i], t0)
+    return nothing
+end
+
+function temporary_rates(x)
+    tmp = similar(x)
+    Threads.@threads for i in eachindex(x)
+        tmp[i] = -x[i]
+    end
+    # The new array still contains an expansion used by the loop.
+    return Taylor1{Float64}[tmp[1]]
+end
+
+@taylorize function local_rate!(dx, x, params, t)
+    sol, threaded = params
+    rates = threaded ? temporary_rates(x) : [Taylor1(0.0, order(t))]
+    p = (; sol, rates)
+    update_rate!(p, 1, constant_term(t), 1)
+    dx[1] = rates[1] * x[1]
+    return nothing
+end
+
+@taylorize function local_cache!(dx, x, params, t)
+    rv, threaded = params
+    # Even a separate array can contain a temporary expansion.
+    rates = threaded ? temporary_rates(x) : Taylor1{Float64}[Taylor1(0.0, order(t))]
+    cached_rate!(rates, 1, t, x[1], rv)
+    dx[1] = rates[1] * x[1]
+    return nothing
+end
+
+function add_rate!(y, p, t0)
+    a, b = y.coeffs, p.coeffs
+    a[1] += b[1] + t0 * b[2]
+    return nothing
+end
+
+@taylorize function solution_rates!(dx, x, p, t)
+    t0 = constant_term(t)
+    ind, indices = p.ind, p.indices
+    if p.threaded
+        Threads.@threads for i in eachindex(indices)
+            update_rate!(p, ind, t0, indices[i])
+        end
+    else
+        for i in indices
+            update_rate!(p, ind, t0, i)
+        end
+    end
+    for i in eachindex(x)
+        dx[i] = p.rates[i] * x[i]
+    end
+    return nothing
+end
+
+@testset "Evaluation of a Taylor solution at order zero" begin
+    a = [Taylor1([1.0, 2.0]) Taylor1([2.0, -1.0])]
+    sol = TaylorSolution([0.0, 1.0], [1.0 2.0; 3.0 1.0], a, nothing)
+    x0 = [0.25, 0.5]
+    for threaded in (false, true)
+        p = (; sol, rates = [Taylor1(8) for _ in x0], ind = 1, indices = [2, 1], threaded)
+        rv = check_coefficients(solution_rates!, x0, p, 8; threaded)
+        check_coefficients(solution_rates!, x0, p, 8; t0 = 0.5, rv, threaded)
+        @test_throws ArgumentError rv(0, 0, update_rate!, p, 1, 0.0, 1)
+    end
+    # The result depends on the previous value of the destination.
+    @test !TI.TaylorizeIR.writes_solution(add_rate!, Float64)
+
+    # The coefficients of the source must be known at order zero, also
+    # when using the same auxiliary variables in a subsequent call.
+    args = TI.init_expansions(0.0, x0, 8)
+    p = (; sol = deepcopy(sol), rates = [Taylor1(8) for _ in x0], ind = 1,
+        indices = [2, 1], threaded = false)
+    rv = TI._allocate_jetcoeffs!(Val(solution_rates!), args..., p)
+    p.sol.p[1, 1] = args[2][1]
+    @test_throws ArgumentError TI.jetcoeffs!(Val(solution_rates!), args..., p, rv)
+
+    # The constructor or the threaded loop overwrites the coefficients
+    # at each order. Use the default method so the call is repeated as well.
+    rv = TI.RetAlloc{Taylor1{Float64}}()
+    push!(rv.v0, Taylor1(8))
+    output = TI.NonDenseOutput()
+    t = 0.01
+    for threaded in (false, true), (f, data, expected) in
+            ((local_rate!, sol, exp(t + t^2)), (local_cache!, rv, exp(t^2 / 2)))
+        p = (data, threaded)
+        cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
+            output, 0.0, [1.0], 100, 8, f, p)
+        @test cache.parse_eqs === Val(false)
+        result = taylorinteg!(output, f, [1.0], 0.0, t, 1e-14, cache, p)
+        @test result.x[end, 1] ≈ expected
+    end
+end
+
+@taylorize function threaded_rows!(dx, x, p, t)
+    a = similar(x)
+    Threads.@threads for i in eachindex(x)
+        a[i] = t
+        dx[i] = row(a, i)[1]
+    end
+    return nothing
+end
+
 @taylorize function threaded_expansions!(dx, x, threaded, t)
     a = similar(x)
     if threaded
@@ -681,6 +1140,18 @@ end
 end
 
 @testset "Threaded loops at order zero" begin
+    # Each iteration reads only its own entry. The decision to compute a
+    # row at order zero must be independent of the other assignments.
+    t, x, dx = TI.init_expansions(0.0, [1.0, 2.0], 8)
+    parent = TI.TaylorizeIR.Jet(t, dx)
+    group = TI.TaylorizeIR.Jet(t, dx, t, parent)
+    shared, _ = parent(0, 0, Base.vect, t, t)
+    own, _ = group(0, 0, Base.vect, t, t)
+    @test TI.TaylorizeIR.complete(parent, shared)
+    @test !TI.TaylorizeIR.complete(group, shared)
+    @test TI.TaylorizeIR.complete(group, own)
+    check_coefficients(threaded_rows!, [1.0, 2.0], nothing, 8; threaded = true)
+
     # The coefficients needed by evaluate are known after the loop,
     # including when the first threaded call follows a serial one.
     q0 = [0.25, 0.5]
@@ -906,6 +1377,499 @@ end
     check_coefficients(scalar, z, x -> abs(x) * x, 12; t0 = 0.0)
 end
 
+@taylorize function reversed!(dx, x, p, t)
+    dx[2] = x[1]^2
+    dx[1] = t - x[1]
+    return (t, x)
+end
+
+@taylorize function dependent!(dx, x, p, t)
+    dx[2] = dx[1]
+    dx[1] = x[1]
+    return nothing
+end
+
+@taylorize function prescribed!(dx, x, p, t)
+    dx[1] = sin(t)
+    return nothing
+end
+@order_zero prescribed!
+
+@testset "Tuples of derivatives" begin
+    for T in (Float32, Float64)
+        x0 = T[0.25, 0.5]
+        t, x, dx = TI.init_expansions(zero(T), x0, 8)
+        # The order of the assignments and the return value of the equations
+        # do not affect the order of the derivatives.
+        rv = check_coefficients(reversed!, x0, nothing, 8)
+        rhs, _ = TI.TaylorizeIR.initial_order!(rv, reversed!, x, nothing, t)
+        @test rhs isa NTuple{2,Taylor1{T}}
+        args = TI.init_expansions(zero(T), x0[1:1], 8)
+        @test_throws BoundsError TI._allocate_jetcoeffs!(Val(reversed!), args..., nothing)
+
+        # Use the method of Jet supplied by @order_zero.
+        rv = TI._allocate_jetcoeffs!(Val(prescribed!), t, x, dx, nothing)
+        rhs, n = TI.TaylorizeIR.initial_order!(rv, prescribed!, x, nothing, t)
+        @test rhs === rv.rhs
+        @test iszero(n)
+
+        # Only the first derivative is assigned by linear!. The second
+        # must use the original value, even if the two entries coincide.
+        dx[1][8] = T(3)
+        dx[1][0] = T(2)
+        dx[2] = dx[1]
+        rv = TI._allocate_jetcoeffs!(Val(linear!), t, x, dx, one(T))
+        TI.jetcoeffs!(Val(linear!), t, x, dx, one(T), rv)
+        @test dx[1][8] == 3
+        @test x[2][1] == 2
+        @test dx[1][0] == x0[1]
+    end
+
+    u = only(variables(JetSpace(order = 2, variables = [:u])))
+    for a in (0.25, 0.25 + Taylor1(2), 0.25 + u)
+        x0 = [a, zero(a)]
+        t, x, dx = TI.init_expansions(0.0, x0, 8)
+        rv = check_coefficients(oscillator!, x0, nothing, 8; t0 = 0.0)
+        rhs, _ = TI.TaylorizeIR.initial_order!(rv, oscillator!, x, nothing, t)
+        @test rhs isa Tuple
+
+        # The second derivative is the first one before the assignment.
+        rv = TI._allocate_jetcoeffs!(Val(dependent!), t, x, dx, nothing)
+        TI.jetcoeffs!(Val(dependent!), t, x, dx, nothing, rv)
+        @test dx[1][0] == a
+        @test iszero(x[2][1])
+    end
+end
+
+@taylorize function four_derivatives!(dx, x, p, t)
+    dx[1] = x[2]
+    dx[2] = t - x[1]
+    dx[3] = x[4]
+    dx[4] = -x[3]
+    return nothing
+end
+
+@taylorize function five_derivatives!(dx, x, p, t)
+    dx[1] = x[2]
+    dx[2] = t - x[1]
+    dx[3] = x[4]
+    dx[4] = -x[3]
+    dx[5] = x[1] + x[3]
+    return nothing
+end
+
+@testset "Fixed indices of the derivatives" begin
+    u = only(variables(JetSpace(order = 2, variables = [:u])))
+    for a in (0.25, 0.25 + Taylor1(4), 0.25 + Taylor1(31), 0.25 + u)
+        x0 = [a, 2a, 3a, 4a, 5a, 6a]
+        for (f, n) in ((four_derivatives!, 4), (five_derivatives!, 5))
+            check_coefficients(f, x0[1:n], nothing, 8; t0 = 0.0)
+            (; t, x, dx, rv) = TI.init_expansions(0.0, x0, 8, f)
+            rhs, _ = TI.TaylorizeIR.initial_order!(rv, f, x, nothing, t)
+            if a isa Taylor1
+                @test isempty(rv.tmp)
+                D = TI.TaylorizeIR.Derivative{typeof(a)}
+                if n == 4
+                    @test rhs isa Tuple{eltype(x),D,eltype(x),D}
+                else
+                    @test rhs isa Vector{D}
+                end
+            elseif n == 4
+                @test rhs isa NTuple{4,eltype(x)}
+            else
+                @test rhs === rv.rhs
+            end
+
+            # The number of assignments can be smaller than the number
+            # of dependent variables. Keep the unassigned derivative.
+            dx[6][0] = 3a
+            TI.jetcoeffs!(Val(f), t, x, dx, nothing, rv)
+            @test x[2][2] == (1 - x0[2]) / 2
+            @test x[n][1] == (n == 4 ? -x0[3] : x0[1] + x0[3])
+            @test x[6][1] == dx[6][0] == 3a
+
+            # Copying the time back to an unassigned entry must not
+            # undo the assignment to the first derivative.
+            if t isa eltype(dx)
+                dx[1] = dx[6] = t
+                TI.jetcoeffs!(Val(f), t, x, dx, nothing, rv)
+                @test x[6][2] == 0.5
+                @test dx[1][0] == x0[2]
+                @test dx[2][1] == 1 - x0[2]
+            end
+        end
+    end
+end
+
+@taylorize function combinations!(dx, x, indices, t)
+    for i in indices
+        dx[i] = x[1] + x[i]
+        dx[3-i] = -x[i]
+    end
+    return nothing
+end
+
+@taylorize function differences!(dx, x, i, t)
+    for j in eachindex(x)
+        dx[j] = x[3-j] - x[j]
+    end
+    dx[i] = x[1]
+    return nothing
+end
+
+struct AddIndex end
+Base.setindex!(x::Vector{<:Taylor1}, v::Taylor1, ::AddIndex) = setindex!(x, x[1] + v, 1)
+
+struct CopyIndex end
+Base.getindex(x::Vector{<:Taylor1}, ::CopyIndex) = deepcopy(x[1])
+Base.setindex!(x::Vector{<:Taylor1}, v::Taylor1, ::CopyIndex) = setindex!(x, v, 1)
+
+@taylorize function indexed_derivative!(dx, x, idx, t)
+    for i in eachindex(x)
+        dx[i] = -x[idx]
+    end
+    dx[idx] = x[1] - x[2]
+    return nothing
+end
+
+@testset "Sums and differences of dependent variables" begin
+    u = Taylor1(4)
+    x0 = [0.25 + u, 0.5 - u]
+    rv = check_coefficients(combinations!, x0, [1, 2], 8; t0 = 0.0)
+    @test isempty(rv.tmp)
+    check_coefficients(combinations!, x0, [2, 1], 8; t0 = 0.0, rv = rv)
+    check_coefficients(combinations!, x0, [1, 1], 8; t0 = 0.0, rv = rv)
+
+    # The last assignment replaces one of the two differences.
+    rv = check_coefficients(differences!, x0, 1, 8; t0 = 0.0)
+    @test isempty(rv.tmp)
+    check_coefficients(differences!, x0, 2, 8; t0 = 0.0, rv = rv)
+    # Integer indices of a different size need no additional arrays.
+    check_coefficients(differences!, x0, Int32(1), 8; t0 = 0.0, rv = rv)
+    @test length(rv.arrays) == 1
+
+    # A special method of setindex! may replace a saved difference.
+    check_coefficients(differences!, x0, CopyIndex(), 8; t0 = 0.0)
+
+    # Another method of setindex! may use the previously assigned difference.
+    (; t, x, dx, rv) = TI.init_expansions(0.0, x0, 8, differences!, AddIndex())
+    TI.jetcoeffs!(Val(differences!), t, x, dx, AddIndex(), rv)
+    @test all(dx[1][k] ≈ x[2][k] for k in 0:7)
+    @test all(x[1][k+1] ≈ x[2][k] / (k+1) for k in 0:7)
+    # Reuse the same arrays for an assignment which replaces the difference.
+    check_coefficients(differences!, x0, CopyIndex(), 8; t0 = 0.0, rv = rv)
+
+    # The copy returned by getindex at order zero has no higher coefficients.
+    t, x, dx = TI.init_expansions(0.0, x0, 8)
+    rv = TI._allocate_jetcoeffs!(Val(indexed_derivative!), t, x, dx, CopyIndex())
+    TI.jetcoeffs!(Val(indexed_derivative!), t, x, dx, CopyIndex(), rv)
+    @test all(x[1][k+1] == (x[1][k] - x[2][k]) / (k+1) for k in 0:7)
+    @test all(x[2][k+1] == -x[1][k] / (k+1) for k in 0:7)
+end
+
+@taylorize function time_derivative!(dx, x, n, t)
+    for i in 1:n
+        dx[i] = -x[i]
+        dx[n+i] = t
+    end
+    return nothing
+end
+
+@taylorize function time_argument!(dx, x, p, t...)
+    dx[1] = t[1] - x[1]
+    return nothing
+end
+
+@taylorize function time_differences!(dx, x, p, t)
+    dx[1] = x[2] - t
+    dx[2] = t + x[1]
+    return nothing
+end
+
+@testset "Taylor expansions for jetcoeffs!" begin
+    x0 = [0.25 + Taylor1(4), 0.5 - Taylor1(4)]
+    check_coefficients(time_argument!, x0[1:1], nothing, 8; t0 = 0.0)
+
+    # Both operands can be the time. The first assignment may change
+    # a coefficient of t needed to compute the second derivative.
+    rv = check_coefficients(time_differences!, x0, nothing, 8; t0 = 0.0)
+    @test isempty(rv.tmp)
+    t, x, dx = TI.init_expansions(0.0, x0, 8)
+    t[1][2] = 0.5
+    saved = deepcopy(t[1])
+    dx[1].coeffs[1] = t[1]
+    TI.jetcoeffs!(Val(time_differences!), t, x, dx, nothing, rv)
+    @test dx[1][1] == x0[1] - saved
+    @test dx[2][1] == saved + x0[2]
+    @test x[2][2] == dx[2][1] / 2
+
+    # Assigning the time to dx[2] must restore its original coefficient.
+    (; t, x, dx, rv) = TI.init_expansions(0.0, x0, 8, time_derivative!, 1)
+    dx[1].coeffs[1] = t[1]
+    dx[2] = t
+    TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)
+    @test dx[2][1] == 1.0
+    @test x[2][2] == 0.5
+
+    for cache in (
+        TI.init_expansions(0.0, x0, 8, time_derivative!, 1),
+        TI.init_cache(TI.NonDenseOutput(), 0.0, x0, 10, 8, time_derivative!, 1),
+    )
+        (; t, x, dx, rv) = cache
+        @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)
+        @test x[2][2] == 0.5
+        @test dx[2][1] == 1.0
+
+        # Computing dx[1][0] must not change t[1] before the next order.
+        saved = t[1]
+        t.coeffs[2] = dx[1][0]
+        TI.TaylorSeries.identity!(t[1], 2 * saved)
+        @test (@allocated TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)) == 0
+        @test x[2][2] == 1.0
+        @test dx[2][1] == 2.0
+
+        t.coeffs[2] = saved
+        @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)
+        @test x[2][2] == 0.5
+        @test dx[2][1] == 1.0
+    end
+end
+
+@taylorize function shared_time!(dx, x, p, t)
+    dx[1] = x[1]
+    dx[2] = sin(t)
+    return nothing
+end
+
+@taylorize function signed_pair!(dx, x, p, t)
+    dx[1] = x[1]
+    dx[2] = -x[2]
+    return nothing
+end
+
+@taylorize function time_product!(dx, x, p, t)
+    dx[1] = x[1]
+    dx[2] = t * x[2]
+    return nothing
+end
+
+# A more specific method may supply its own auxiliary variables.
+function TI._allocate_jetcoeffs!(
+    ::Val{time_product!}, t::Taylor1{T}, x::Vector{Taylor1{T}}, dx::Vector{Taylor1{T}},
+    used::Ref{Bool},
+) where {T<:Taylor1}
+    used[] = true
+    return TI.TaylorizeIR.allocate(time_product!, t, x, dx, used)
+end
+
+@testset "Specialized auxiliary variables" begin
+    q0 = [0.25 + Taylor1(4), 0.5 - Taylor1(4)]
+    used = Ref(false)
+    TI.init_expansions(0.0, q0, 8, time_product!, used)
+    @test used[]
+    used[] = false
+    cache = TI.init_cache(TI.NonDenseOutput(), 0.0, q0, 10, 8, time_product!, used)
+    @test used[]
+    @test cache.parse_eqs === Val(true)
+end
+
+@testset "Shared coefficients in tuples of derivatives" begin
+    # The recursion for sin(t) uses lower coefficients of the time.
+    q0 = [0.25, 0.5]
+    (; t, x, dx, rv) = TI.init_expansions(0.0, q0, 8, shared_time!)
+    rhs, _ = TI.TaylorizeIR.initial_order!(rv, shared_time!, x, nothing, t)
+    @test rhs isa Tuple
+    dx[1] = t
+    TI.jetcoeffs!(Val(shared_time!), t, x, dx, nothing, rv)
+    @test x[2][4] == -1 / 24
+    @test dx[2][3] == -1 / 6
+
+    # The first assignment must leave the time available for the second.
+    (; t, x, dx, rv) = TI.init_expansions(0.0, q0, 8, time_derivative!, 1)
+    dx[1] = t
+    TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)
+    @test dx[2][1] == 1.0
+    @test x[2][2] == 0.5
+
+    # The second derivative is assigned the time, even when both
+    # derivatives share the expansion of t.
+    for u in (0.0, Taylor1(4))
+        (; t, x, dx, rv) = TI.init_expansions(0.0, q0 .+ u, 8, time_derivative!, 1)
+        dx[1] = dx[2] = t
+        TI.jetcoeffs!(Val(time_derivative!), t, x, dx, 1, rv)
+        @test x[1][1] == -(q0[1] + u)
+        @test x[2][2] == 0.5
+        @test iszero(dx[2][0])
+        @test dx[2][1] == 1.0
+    end
+
+    # Save the second derivative last, even if the orders differ.
+    for u in (Taylor1(4), only(variables(JetSpace(order = 2, variables = [:u]))))
+        q0 = [0.25 + u, 0.5 - u]
+        (; t, x, dx, rv) = TI.init_expansions(0.0, q0, 8, signed_pair!)
+        @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        dx[1].coeffs[2] = dx[2][0]
+        @test !TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        TI.jetcoeffs!(Val(signed_pair!), t, x, dx, nothing, rv)
+        @test dx[1][1] === dx[2][0]
+        @test dx[2][0] == x[2][1] == -q0[2]
+        @test x[1][2] == q0[1] / 2
+
+        # The coefficients may already be shared when allocating the arrays.
+        rv = TI._allocate_jetcoeffs!(Val(signed_pair!), t, x, dx, nothing)
+        @test !TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        TI.jetcoeffs!(Val(signed_pair!), t, x, dx, nothing, rv)
+        @test dx[2][0] == -q0[2]
+        parsed, rv = TI._determine_parsing!(true, signed_pair!, t, x, dx, nothing)
+        @test parsed
+        @test !TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        @test dx[2][0] == -q0[2]
+    end
+end
+
+@testset "Shared homogeneous polynomials in the derivatives" begin
+    u = variables(JetSpace(order = 2, variables = [:u, :v, :w, :z]))
+    q0 = [1.0 + u[1], 2.0 + u[2]]
+    (; t, x, dx, rv) = TI.init_expansions(0.0, q0, 3, signed_pair!)
+    # Only the terms of degree one share their numerical coefficients.
+    saved = dx[1][1][1]
+    dx[1][1].coeffs[2] = dx[2][0][1]
+    @test !TI.TaylorizeIR.init_rhs!(rv, x, dx)
+    TI.jetcoeffs!(Val(signed_pair!), t, x, dx, nothing, rv)
+    @test dx[2][0] == x[2][1] == -q0[2]
+    dx[1][1].coeffs[2] = saved
+    @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
+
+    # The time and a homogeneous polynomial can share the same array.
+    (; x, dx, rv) = TI.init_expansions(0.0, q0, 3, time_product!)
+    t = Taylor1(dx[1][0][1].coeffs)
+    t[1] = 1.0
+    @test !TI.TaylorizeIR.init_rhs!(rv, x, dx, t)
+    TI.jetcoeffs!(Val(time_product!), t, x, dx, nothing, rv)
+    @test x[2][2] == q0[2] / 2
+end
+
+@testset "Time expansion for tuples of derivatives" begin
+    q0 = [0.25 + Taylor1(4), 0.5 - Taylor1(4)]
+    for cache in (
+        TI.init_expansions(0.0, q0, 8, oscillator!),
+        TI.init_cache(TI.NonDenseOutput(), 0.0, q0, 10, 8, oscillator!),
+        TI.init_cache(TI.TimeRangeOutput(0.0:0.1:0.5), q0, 10, 8, oscillator!),
+    )
+        (; t, x, dx, rv) = cache
+        TI.jetcoeffs!(Val(oscillator!), t, x, dx, nothing, rv)
+        @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        saved = t[1]
+        t.coeffs[2] = dx[1][0]
+        TI.TaylorSeries.identity!(t[1], one(q0[1]))
+        TI.jetcoeffs!(Val(oscillator!), t, x, dx, nothing, rv)
+        @test !TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        @test dx[2][1] == 1 - q0[2]
+        @test x[2][2] == (1 - q0[2]) / 2
+
+        # Restoring the original polynomial also restores independent storage.
+        t.coeffs[2] = saved
+        t[1][0] = 2.0
+        TI.jetcoeffs!(Val(oscillator!), t, x, dx, nothing, rv)
+        @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        @test dx[2][1] == 2 - q0[2]
+        @test x[2][2] == (2 - q0[2]) / 2
+    end
+end
+
+@testset "Coefficients of the derivatives" begin
+    u = Taylor1(4)
+    x0 = [0.25 + u, 0.5 - u]
+    indices = [1, 2]
+    standalone = check_coefficients(combinations!, x0, indices, 8; t0 = 0.0)
+    @test !isnothing(standalone.storage)
+
+    for cache in (
+        TI.init_cache(TI.NonDenseOutput(), 0.0, x0, 10, 8, combinations!, indices),
+        TI.init_cache(TI.TimeRangeOutput(0.0:0.1:0.5), x0, 10, 8, combinations!, indices),
+    )
+        (; t, x, dx, rv) = cache
+        @test cache.parse_eqs === Val(true)
+        @test TI.TaylorizeIR.init_rhs!(rv, x, dx)
+        dx[1][8][0] = 3.0
+        @test (@allocated TI.jetcoeffs!(Val(combinations!), t, x, dx, indices, rv)) == 0
+        @test all(dx[1][k] == -x[2][k] for k in 0:7)
+        @test all(dx[2][k] == x[1][k] + x[2][k] for k in 0:7)
+        @test dx[1][8] == 3.0
+
+        # Two derivatives may share a coefficient even at different orders.
+        # The assignment to the second derivative must be the last one.
+        saved = dx[1][1]
+        dx[1].coeffs[2] = dx[2][0]
+        TI.jetcoeffs!(Val(combinations!), t, x, dx, indices, rv)
+        @test dx[1][1] === dx[2][0]
+        @test dx[2][0] == x0[1] + x0[2]
+        @test x[1][2] == -x[2][1] / 2
+        dx[1].coeffs[2] = Taylor1(3)
+        @test_throws DimensionMismatch TI.jetcoeffs!(Val(combinations!), t, x, dx, indices, rv)
+        dx[1].coeffs[2] = saved
+
+        # Reuse the cache with other expansions, then with the original ones.
+        check_coefficients(combinations!, x0, [2, 1], 8; t0 = 0.0, rv)
+        TI.jetcoeffs!(Val(combinations!), t, x, dx, indices, rv)
+        @test dx[1][1] == -x[2][1]
+    end
+
+    # One derivative is a dependent variable and the other is a difference.
+    cache = TI.init_cache(TI.NonDenseOutput(), 0.0, x0, 10, 8, differences!, 1)
+    TI.jetcoeffs!(Val(differences!), cache.t, cache.x, cache.dx, 1, cache.rv)
+    @test all(cache.dx[1][k] == cache.x[1][k] for k in 0:7)
+    @test all(cache.dx[2][k] == cache.x[1][k] - cache.x[2][k] for k in 0:7)
+end
+
+@taylorize function reversed_loop!(dx, x, indices, t)
+    n = length(x)
+    for i in indices
+        dx[n+1-i] = x[i]
+    end
+    return nothing
+end
+
+@taylorize function previous!(dx, x, n, t)
+    for i in n:-1:2
+        dx[i] = dx[i-1]
+    end
+    dx[1] = x[1]
+    return nothing
+end
+
+@testset "Derivatives assigned in a loop" begin
+    u = only(variables(JetSpace(order = 2, variables = [:u])))
+    for a in (0.25 + Taylor1(4), 0.25 + u)
+        x0 = [a, 2a]
+        rv = check_coefficients(reversed_loop!, x0, [1, 2], 8; t0 = 0.0)
+
+        # Two assignments need not replace both entries. Reuse the cache
+        # with different indices and a common expansion for the derivatives.
+        for indices in ([1, 2], [2, 2], [1], Int[], [2, 1])
+            t, x, dx = TI.init_expansions(0.0, x0, 8)
+            dx[1][0] = 3a
+            dx[1][8] = 5a
+            dx[2] = dx[1]
+            TI.jetcoeffs!(Val(reversed_loop!), t, x, dx, indices, rv)
+            @test x[1][1] == (2 in indices ? 2a : 3a)
+            @test x[2][1] == (1 in indices ? a : 3a)
+            @test dx[1][8] == 5a
+        end
+
+        # Reading dx or passing it to another function requires the
+        # original entries to remain available during the computation.
+        for (f, p) in ((previous!, 2), (forward_pendula!, 1))
+            t, x, dx = TI.init_expansions(0.0, x0, 8)
+            rv = TI._allocate_jetcoeffs!(Val(f), t, x, dx, p)
+            TI.jetcoeffs!(Val(f), t, x, dx, p, rv)
+            @test x[2][1] ≈ (f === previous! ? zero(a) : -sin(a))
+        end
+    end
+end
+
 @testset "Arrays of derivatives" begin
     t = Taylor1(Rational{Int}, 5)
     x = [Taylor1(a, 5) for a in [1.0 2.0; 3.0 4.0]]
@@ -991,7 +1955,11 @@ end
     # Taylor expansion. Neither may share coefficients with the derivative.
     t, x, dx = TI.init_expansions(0.0, q0, 12)
     rv = TI._allocate_jetcoeffs!(Val(pendula!), t, x, dx, 1)
+    # jetcoeffs! computes only orders 0 through 11 of each derivative.
+    dx[1][12][1][1] = 2.0
     TI.jetcoeffs!(Val(pendula!), t, x, dx, 1, rv)
+    @test dx[1][12][1][1] == 2.0
+    @test all(k -> dx[1][k] == x[2][k], 0:11)
     saved = deepcopy(dx)
     TI.TaylorSeries.zero!(x[2][0])
     @test dx[1] == saved[1]
@@ -1000,6 +1968,9 @@ end
 
     # A change of variables or of variational order requires a new cache.
     other = JetSpace(order = 4, variables = [:a, :b])
+    bad_dx = deepcopy(dx)
+    bad_dx[2].coeffs[3] = first(variables(other))
+    @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), t, x, bad_dx, 1, rv)
     for q in (variables(other), variables(sp; order = 2))
         args = TI.init_expansions(0.0, q, 12)
         @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), args..., 1, rv)
@@ -1028,6 +1999,21 @@ end
     return nothing
 end
 
+@taylorize real_time(x, p, t::Taylor1{<:Real}) = sin(t) * x
+@taylorize function real_time!(dx, x, p, t::Taylor1{<:Real})
+    dx[1] = sin(t) * x[1]
+    return nothing
+end
+
+@testset "Equations requiring a time with real coefficients" begin
+    q = 1 + Taylor1(2)
+    for (f, x0) in ((real_time, q), (real_time!, [q]))
+        @test_throws ArgumentError taylorinteg(f, x0, 0.0, 0.5, 16, 1e-14)
+    end
+    sol = taylorinteg(real_time, 1.0, 0.0, 0.5, 16, 1e-14)
+    @test last(sol.x) ≈ exp(1 - cos(0.5))
+end
+
 @taylorize parameter_rate(x, p, t) = sin(p + 1) * x
 @taylorize linear_rate(x, p, t::Taylor1) = (t + p) * x
 
@@ -1046,6 +2032,12 @@ end
     check_coefficients(pendula!, [0.5 + ξ, ξ], 1, 12; t0 = 0.0, rv)
     @test dx[2] == saved[2]
     # A coefficient of a different order requires a new cache.
+    bad_time = deepcopy(t)
+    bad_time.coeffs[3] = Taylor1(3)
+    @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), bad_time, x, dx, 1, rv)
+    bad_dx = deepcopy(dx)
+    bad_dx[2].coeffs[3] = Taylor1(3)
+    @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), t, x, bad_dx, 1, rv)
     x[1].coeffs[3] = Taylor1(3)
     @test_throws DimensionMismatch TI.jetcoeffs!(Val(pendula!), t, x, dx, 1, rv)
 
@@ -1064,6 +2056,13 @@ end
             h = exp(cos(t0) - cos(t0 + Taylor1(8)))
             @test all(k -> x[1][k] ≈ h[k] * x0[1], 0:8)
             @test (@allocated TI.jetcoeffs!(Val(modulated!), t, x, dx, nothing, rv)) == 0
+            # A direct call can also supply the time with real coefficients.
+            # The coefficient of order 8 of the derivative is not computed.
+            dx[1][8][1] = 2.0
+            TI.jetcoeffs!(Val(modulated!), t0 + Taylor1(8), x, dx, nothing, rv)
+            @test all(k -> x[1][k] ≈ h[k] * x0[1], 0:8)
+            @test all(k -> dx[1][k] ≈ (k + 1) * x[1][k+1], 0:7)
+            @test dx[1][8][1] == 2.0
             sol = taylorinteg!(output, modulated!, x0, t0, 1.0, 1e-14, cache, nothing)
             @test sol.x[end, 1] ≈ exp(cos(t0) - cos(1.0)) * x0[1]
         end

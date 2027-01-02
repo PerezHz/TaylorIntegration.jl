@@ -24,7 +24,7 @@ function measure(f::F, x, p, tf, order, abstol) where {F}
 end
 
 @show VERSION Threads.nthreads() pkgversion(TI) pkgversion(TI.TaylorSeries) pkgversion(IRTools)
-println("Times in μs. Ratios are relative to the current @taylorize.")
+println("Times in μs. Ratios are relative to the first method for each problem.")
 println("An asterisk marks fallback to generic integration.")
 println("problem          method     steps    tmp    init μs  init bytes    solve μs  allocations   ratio")
 function compare(label, variants, x, p, tf; order=28, abstol=1e-18, parsed=true)
@@ -37,7 +37,7 @@ function compare(label, variants, x, p, tf; order=28, abstol=1e-18, parsed=true)
     end
     results = reverse_order ? reverse(trials) : trials
     ref = first(results)
-    @assert ref.specialized == parsed
+    @assert ref.specialized == parsed && !ref.ir
     @assert last(results).specialized && last(results).ir
     for (name, result) in zip(keys(variants), results)
         (; sol, specialized, tmp, setup, solve) = result
