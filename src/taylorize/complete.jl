@@ -6,9 +6,12 @@ function binding(x)
     return getfield(x.mod, x.name)
 end
 
+# Some functions, such as sinpi and cospi, are defined in Base.Math.
+base_function(f) = parentmodule(f) === Base || parentmodule(f) === Base.Math
+
 # Operations for which the coefficient of the current order suffices.
 function arithmetic(f)
-    return f isa Function && parentmodule(f) === Base &&
+    return f isa Function && base_function(f) &&
         (f === Base.literal_pow || haskey(TS._dict_binary_ops, nameof(f)) ||
             haskey(TS._dict_unary_ops, nameof(f)))
 end
@@ -34,7 +37,7 @@ whereas a negation only uses the coefficient of the current order.
     j::Jet{T,S}, k, n, needed, f::F, args::Vararg{Any,N},
 ) where {T,S,F,N}
     needed || return apply(j, k, n, f, args...)
-    if f isa Function && parentmodule(f) !== Base
+    if f isa Function && !base_function(f)
         if !needs_complete(f) && order_zero_call(f, args...).result
             return by_order(j, k, n, f, true, true, args...)
         end
@@ -66,7 +69,8 @@ function complete_arguments(ir)
         op[1] isa GlobalRef || return false
         f = binding(op[1])
         return ismissing(f) ||
-            (f isa Function && !(parentmodule(f) in (Base, Core, TS, TI, Threads)))
+            (f isa Function && !base_function(f) &&
+                !(parentmodule(f) in (Core, TS, TI, Threads)))
     end
     pending = Tuple{Variable,GlobalRef,Int}[]
     for (_, st) in ir
@@ -258,7 +262,9 @@ not have defined the function.
 @inline function needs_complete(j::Jet{T,S}, mod, name, nargs) where {T,S}
     isdefined(mod, name) || return false
     f = getfield(mod, name)
+    needs_complete(f) && return true
+    f isa Function && base_function(f) && return false
     # Only the type of the expansion enters the choice of method.
-    return needs_complete(f) || order_zero_call(f, ntuple(_ -> j.aux, Val(nargs))...).inputs ||
+    return order_zero_call(f, ntuple(_ -> j.aux, Val(nargs))...).inputs ||
         (T !== S && order_zero_call(f, ntuple(_ -> j.time, Val(nargs))...).inputs)
 end
