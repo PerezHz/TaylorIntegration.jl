@@ -249,8 +249,10 @@ end
                     return methodinstance(args[1], args[2], by_order, args[3:end]...)
                 end
                 if iszero(args[1])
+                    writable(methodinstance, $(expansions.array)) &&
+                        throw(ArgumentError("Expected a separate destination"))
                     dest, source = $(expansions.dest), $(expansions.source)
-                    check_output!(methodinstance, dest, source)
+                    check_output!(methodinstance, args[2], dest, source)
                     $(expansions.f)(dest, source, $(expansions.time)) === nothing ||
                         throw(ArgumentError("Expected nothing"))
                 end

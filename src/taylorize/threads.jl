@@ -207,6 +207,7 @@ function (j::Jet)(k, n::Int, run::typeof(Threads.threading_run), body::F, static
         skip && return nothing, n
         return @noinline j(k, n, body, 1)
     end
+    iszero(k) && (j.nouter = n)
     tasks = workspace!(j, k, (nt,), Tuple{typeof(j),NTuple{3,Int}})
     function group(i)
         if iszero(k) && !isassigned(tasks, i)

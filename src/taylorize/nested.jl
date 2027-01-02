@@ -17,9 +17,12 @@ For an array, tuple or named tuple of parameters, check each entry.
 end
 @inline complete(j, params::Union{Tuple,NamedTuple,AbstractArray}) =
     all(x -> complete(j, x), params)
-# A function can use only the first few entries of a temporary array.
-@inline complete(j, a::Array{<:Taylor1}) =
-    all(i -> isassigned(a, i) && complete(j, a[i]), eachindex(a))
+@inline function complete(j, a::Array{<:Taylor1})
+    # In a threaded loop another group may still be assigning entries
+    # of a shared array. Only inspect arrays local to this group.
+    isnothing(j.parent) || a in j.owned || return false
+    return all(i -> isassigned(a, i) && complete(j, a[i]), eachindex(a))
+end
 @inline complete(j, x) = isbits(x)
 
 """
@@ -33,15 +36,17 @@ function at_order_zero(
     f::F, j::Jet{T,S}, k, n, ::Type{Taylor1}, args::Vararg{Any,N},
 ) where {F,T,S,N}
     U = T !== S && Base.promote_op(f, map(typeof, args)...) === Taylor1{S} ? S : T
-    c = temporary!(j, k, n+1, U)
+    # The result can be one of the arguments. Keep the reference so that
+    # a subsequent call to jetcoeffs! can update its coefficients.
+    saved = workspace!(j, k, (), Taylor1{U})
     if iszero(k)
         complete(j, args) || throw(ArgumentError("Expected complete Taylor expansions"))
         a = f(args...)::Taylor1{U}
         check_order(j, a)
-        TS.identity!(c, a)
-        push!(complete_expansions(j, c), c => false)
+        saved[] = a
+        push!(complete_expansions(j, a), a => false)
     end
-    return c, n+1
+    return saved[], n
 end
 
 function at_order_zero(

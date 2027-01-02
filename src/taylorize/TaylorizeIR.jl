@@ -84,6 +84,8 @@ mutable struct Jet{T,S,N} <: TI.AbstractRetAlloc{Taylor1{T}}
     const written::Set{UInt}
     time::Taylor1{S}
     const parent::Union{Nothing,Jet{T,S,N}}
+    # Number of temporary expansions in use when starting a threaded loop.
+    nouter::Int
     workers::Union{Nothing,Vector{Worker}}
     # The scope inherited by the tasks is only compared for identity.
     worker_scope::Any
@@ -97,7 +99,7 @@ function Jet(t::Taylor1{S}, rhs::Array{Taylor1{T}}, x::Taylor1{T} = t, parent = 
     shifts = T === S ? complete : Pair{Taylor1{S},Bool}[]
     return Jet(
         order(t), tmp, times, 0, zero(x), rhs, nothing, Array[], Int[], 0, Base.IdSet{Array}(),
-        Array[], complete, shifts, rhs, rhs, Set{UInt}(), t, parent, nothing, nothing, false,
+        Array[], complete, shifts, rhs, rhs, Set{UInt}(), t, parent, 0, nothing, nothing, false,
     )
 end
 

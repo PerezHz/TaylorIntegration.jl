@@ -321,6 +321,14 @@ end
     return nothing
 end
 
+@taylorize function repeated_time!(dx, x, p, t)
+    a = [t, t]
+    a[1] = t
+    dx[1] = a[1] === a[2] ? t : -t
+    dx[2] = order(a[1]) * a[1]
+    return nothing
+end
+
 @taylorize function matrix_product!(dx, x, p, t)
     a = p[1] .+ t
     b = t .* p[2]
@@ -341,6 +349,8 @@ end
     check_coefficients(phases!, x0, nothing, 12)
     check_coefficients(slices!, x0, nothing, 12)
     check_coefficients(coupled!, x0, 2, 12)
+    # The entries still refer to the real time after the assignment.
+    check_coefficients(repeated_time!, ComplexF64[1 + im, 0], nothing, 8; t0 = 0.0)
     for T in (Float32, Float64)
         a = T[1 2 3; -1 0 1]
         b = T[1 2; 0 1; 2 -1]
@@ -379,6 +389,8 @@ TI.@taylorize function oscillator!(dx, x, p, t)
 end
 
 pair(a) = [a, a]
+same_value(a) = identity(a)
+scale(a) = constant_term(a) * a
 
 @taylorize function delayed!(dx, x, p, t)
     rv, delay = p
@@ -387,12 +399,16 @@ pair(a) = [a, a]
     b = [Taylor1(constant_term(dx[i]), order(t)) for i in eachindex(x)]
     before = a[1] + 1
     alias = a[1]
+    # These calls must also preserve the references when their results
+    # are used as arguments of another function.
+    u1 = identity(a[1])
+    u2 = same_value(a[2])
     # Both entries must see the coefficients computed by jetcoeffs!.
     saved = pair(a[1])
     TI.jetcoeffs!(Val(oscillator!), t, a, b, nothing, rv)
     y = evaluate(a, u - delay)
-    dx[1] = y[1] + before + saved[1]
-    dx[2] = alias + b[2] + y[2] + saved[2]
+    dx[1] = y[1] + before + saved[1] + scale(u1)
+    dx[2] = alias + b[2] + y[2] + saved[2] + scale(u2)
     return nothing
 end
 
@@ -775,15 +791,14 @@ end
     return nothing
 end
 
-same_array(a) = identity(a)
-first_row(a) = [a[1] -a[1]]
+row(a, i) = [a[i] -a[i]]
 replace_first!(a) = (a[1] = a[2]; a)
 changed_row(a) = [replace_first!(a)[1] + 1 a[2] + 1]
 
 @taylorize function rows!(dx, x, p, t)
     a = similar(x)
     a[1] = t
-    dx[1] = first_row(a)[1]
+    dx[1] = row(a, 1)[1]
     a[2] = Taylor1(3.0, order(t))
     m = changed_row(a)
     dx[2] = a[1] + m[1]
@@ -793,7 +808,7 @@ end
 @taylorize function shared_array!(dx, x, p, t)
     a = similar(x)
     a[1] = t
-    b = same_array(a)
+    b = same_value(a)
     b[1] = x[1]
     dx[1] = a[1]
     return nothing
@@ -834,7 +849,7 @@ end
         @test x[2] ≈ t^2 - t0^2 + frequency * (t - t0)
         @test x[3] ≈ sin(t) - sin(t0)
     end
-    # Keeping a copy of the result of same_array would lose the assignment.
+    # Keeping a copy of the result of same_value would lose the assignment.
     check_coefficients(shared_array!, [1.0], nothing, 8)
     # The first call reads only the assigned entry. The second changes it
     # through another function at each order.
@@ -979,6 +994,15 @@ end
     @test_throws ArgumentError j(0, 0, cached_rate!, b, 2, t, x[1], p.rv)
     b[2] = b[1]
     @test_throws ArgumentError j(0, 0, cached_rate!, b, 2, t, x[1], p.rv)
+
+    # An operation will write the next coefficient of its result even
+    # if another function has stored the expansion in a separate array.
+    c, n = j(0, 0, *, x[1], x[1])
+    @test !TI.TaylorizeIR.complete(j, c)
+    @test_throws ArgumentError j(0, n, cached_rate!, [c], 1, t, x[1], p.rv)
+    j.nouter = n
+    group = TI.TaylorizeIR.Jet(t, dx, t, j)
+    @test_throws ArgumentError group(0, 0, cached_rate!, [c], 1, t, x[1], p.rv)
 end
 
 # Obtain the Taylor coefficients at t0 from those at the beginning of the step.
@@ -996,6 +1020,22 @@ end
 
 function update_rate!(p, ind, t0, i)
     shift_rate!(p.rates[i], p.sol.p[ind, i], t0)
+    return nothing
+end
+
+@taylorize function local_rate!(dx, x, sol, t)
+    rates = [Taylor1(0.0, order(t))]
+    p = (; sol, rates)
+    update_rate!(p, 1, constant_term(t), 1)
+    dx[1] = rates[1] * x[1]
+    return nothing
+end
+
+@taylorize function local_cache!(dx, x, rv, t)
+    # Even a separate array can contain a temporary expansion.
+    rates = Taylor1{Float64}[Taylor1(0.0, order(t))]
+    cached_rate!(rates, 1, t, x[1], rv)
+    dx[1] = rates[1] * x[1]
     return nothing
 end
 
@@ -1035,6 +1075,29 @@ end
     end
     # The result depends on the previous value of the destination.
     @test !TI.TaylorizeIR.writes_solution(add_rate!, Float64)
+
+    # The constructor resets the coefficients at each order. Use the
+    # default method of jetcoeffs! so the call is repeated as well.
+    rv = TI.RetAlloc{Taylor1{Float64}}()
+    push!(rv.v0, Taylor1(8))
+    output = TI.NonDenseOutput()
+    t = 0.01
+    for (f, p, expected) in ((local_rate!, sol, exp(t + t^2)), (local_cache!, rv, exp(t^2 / 2)))
+        cache = @test_logs (:warn, r"Unable to use the parsed method") TI.init_cache(
+            output, 0.0, [1.0], 100, 8, f, p)
+        @test cache.parse_eqs === Val(false)
+        result = taylorinteg!(output, f, [1.0], 0.0, t, 1e-14, cache, p)
+        @test result.x[end, 1] ≈ expected
+    end
+end
+
+@taylorize function threaded_rows!(dx, x, p, t)
+    a = similar(x)
+    Threads.@threads for i in eachindex(x)
+        a[i] = t
+        dx[i] = row(a, i)[1]
+    end
+    return nothing
 end
 
 @taylorize function threaded_expansions!(dx, x, threaded, t)
@@ -1053,6 +1116,18 @@ end
 end
 
 @testset "Threaded loops at order zero" begin
+    # Each iteration reads only its own entry. The decision to compute a
+    # row at order zero must be independent of the other assignments.
+    t, x, dx = TI.init_expansions(0.0, [1.0, 2.0], 8)
+    parent = TI.TaylorizeIR.Jet(t, dx)
+    group = TI.TaylorizeIR.Jet(t, dx, t, parent)
+    shared, _ = parent(0, 0, Base.vect, t, t)
+    own, _ = group(0, 0, Base.vect, t, t)
+    @test TI.TaylorizeIR.complete(parent, shared)
+    @test !TI.TaylorizeIR.complete(group, shared)
+    @test TI.TaylorizeIR.complete(group, own)
+    check_coefficients(threaded_rows!, [1.0, 2.0], nothing, 8; threaded = true)
+
     # The coefficients needed by evaluate are known after the loop,
     # including when the first threaded call follows a serial one.
     q0 = [0.25, 0.5]

@@ -243,8 +243,10 @@ end
 Store `v` in `a[I...]` and return `a` and the updated `n`. For a real number
 use a constant Taylor expansion of the same order as the dependent variables.
 """
-@inline function store!(j::Jet{T}, k, n, a, v, I::Vararg{Any,N}) where {T,N}
-    if v isa Number && !(v isa Taylor1{T})
+@inline function store!(j::Jet, k, n, a, v, I::Vararg{Any,N}) where {N}
+    # An array of functions of time can have a different coefficient
+    # type from the dependent variables. Keep references to its entries.
+    if v isa Number && !(v isa eltype(a))
         v, n = expansion!(j, k, n, v)
     end
     return setindex!(a, v, I...), n

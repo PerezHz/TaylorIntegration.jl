@@ -107,7 +107,7 @@ function solution_update(ir::IR, types::Tuple)
     refs = Dict{Variable,Tuple{Type,Expr}}(
         x => (types[i], :(args[$(i+2)])) for (i, x) in pairs(inputs)
     )
-    p = source = dest = nothing
+    p = source = dest = array = nothing
     for (idx, (v, st)) in enumerate(ir)
         IRTools.isexpr(st.expr, :call) || return
         op = st.expr.args
@@ -141,13 +141,14 @@ function solution_update(ir::IR, types::Tuple)
             else
                 isnothing(dest) || return
                 dest = v
+                array = a
             end
         elseif op[1] isa GlobalRef && length(op) == 4 && op[2] === dest &&
                 op[3] === source && op[4] in inputs && idx == length(ir)
             source isa Variable || return
             T, t = refs[op[4]]
             T <: Base.IEEEFloat && A === first(refs[source]) === Taylor1{T} || return
-            return (dest = a, source = last(refs[source]), time = t, f = op[1],
+            return (; array, dest = a, source = last(refs[source]), time = t, f = op[1],
                 check = :(writes_solution($(op[1]), $T)))
         else
             return
@@ -321,7 +322,7 @@ function cached_update(ir, types)
             writable(j, dest) && throw(ArgumentError("Expected a separate destination"))
             entries = view(dest, $(indices...))
             for a in entries
-                check_output!(j, a, $(inputs...))
+                check_output!(j, n, a, $(inputs...))
             end
             TS.identity!(saved, t)
             $call === dest && isequal(saved.coeffs, t.coeffs) ||
@@ -337,23 +338,35 @@ function cached_update(ir, types)
 end
 
 """
-    check_output!(j, a, inputs...)
+    check_output!(j, n, a, inputs...)
 
 An expansion written at order zero must keep its coefficients throughout
 the step. Exclude the inputs, time, dependent variables, derivatives and
 previous destinations. Each group of iterations records its own destinations.
 """
-function check_output!(j::Jet{T,S,N}, a::Taylor1, inputs::Vararg{Taylor1,M}) where {T,S,N,M}
+function check_output!(j::Jet{T,S,N}, n, a::Taylor1, inputs::Vararg{Taylor1,M}) where {T,S,N,M}
     check_order(j, a)
     id = only(Base.dataids(a.coeffs))
+    overlaps(x) = Base.mightalias(a.coeffs, x.coeffs)
+    # A previous result must keep its coefficients. A constructor or an
+    # arithmetic operation can also overwrite a temporary expansion at
+    # the next order, even in a separate array.
+    complete(j, a) && throw(ArgumentError("Expected a separate destination"))
     root = j
-    while !isnothing(root.parent)
+    while true
+        # Only the first n temporary expansions can have been used so
+        # far. In an enclosing loop the count can be different.
+        tmp = a isa Taylor1{T} ? root.tmp : root.times
+        for i in 1:min(n, length(tmp))
+            overlaps(tmp[i]) && throw(ArgumentError("Expected a separate destination"))
+        end
+        isnothing(root.parent) && break
         root = root.parent
+        n = root.nouter
     end
     # The equations can reassign entries of j.rhs in a threaded loop.
     # Check the caller's original arrays, which keep their entries.
     state, rhs = root.state, root.derivatives
-    overlaps(x) = Base.mightalias(a.coeffs, x.coeffs)
     if state isa Array{Taylor1{T},N} && rhs isa Array{Taylor1{T},N} && size(state) == size(rhs)
         shared = any(i -> overlaps(state[i]) || overlaps(rhs[i]), eachindex(state))
     else

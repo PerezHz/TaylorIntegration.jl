@@ -338,8 +338,16 @@ For instance, if a call to `jetcoeffs!` computes the coefficients of
 `a`, we can read them from either entry after the call.
 
 For in-place evaluations, use independent storage for each result and
-leave its coefficients unchanged for the rest of the step. In a threaded
-loop each iteration must write to a different destination.
+leave its coefficients unchanged for the rest of the step. For instance,
+we can pass the array of results in the parameters. If we construct
+its entries with `Taylor1(0.0, order(t))` in the equations of motion,
+the constructor resets their coefficients at each order. In this case
+`taylorinteg` uses the default method of `jetcoeffs!`.
+
+In a threaded loop each iteration must write to a different destination.
+If a function only needs `a[i]` from a shared array `a`, we can pass
+`a[i]` directly. This allows `@taylorize` to check whether the coefficients
+of that entry are known at order zero without reading the other entries.
 
 Two calls can write to different entries of the same array. For instance,
 if a loop copies all the coefficients from the auxiliary variables in a
