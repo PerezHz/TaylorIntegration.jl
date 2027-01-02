@@ -298,8 +298,14 @@ for (sine, cosine, both, rule) in (
     (sinpi, cospi, sincospi, TS.sincospi!),
     (sinh, cosh, TS.sinhcosh, TS.sinhcosh!),
 )
+    @eval arithmetic(::typeof($both)) = true
     @eval @inline function (j::Jet)(
-        k, n::Int, f::Union{typeof($sine),typeof($cosine),typeof($both)}, a::Taylor1{T},
+        k, n::Int, f::Union{typeof($sine),typeof($cosine),typeof($both)}, a::Taylor1,
+    )
+        return complete_argument(j, k, n, false, f, a)
+    end
+    @eval @inline function complete_argument(
+        j::Jet, k, n, needed, f::Union{typeof($sine),typeof($cosine),typeof($both)}, a::Taylor1{T},
     ) where {T}
         if is_coefficient(j, a)
             c = temporary!(j, k, n+1)[0]
@@ -307,7 +313,16 @@ for (sine, cosine, both, rule) in (
         else
             check_order(j, a, k)
             s, c = temporary!(j, k, n+1, T), temporary!(j, k, n+2, T)
-            if T <: AbstractFloat
+            # A derivative of either component needs the following
+            # coefficient. Use the same two expansions at every order.
+            if needed && complete_at_zero(j, k, (a,))
+                if iszero(k)
+                    for i in eachindex(a)
+                        $rule(s, c, a, i)
+                    end
+                    push!(complete_expansions(j, s), s => false, c => false)
+                end
+            elseif T <: AbstractFloat
                 @inline $rule(s, c, a, k)
             else
                 $rule(s, c, a, k)

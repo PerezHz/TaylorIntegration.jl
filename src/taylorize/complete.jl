@@ -9,6 +9,12 @@ end
 # Some functions, such as sinpi and cospi, are defined in Base.Math.
 base_function(f) = parentmodule(f) === Base || parentmodule(f) === Base.Math
 
+# Use the same criterion when the module is known only in the generated method.
+function external_function(f)
+    mod = parentmodule(f)
+    return !base_function(f) && mod !== Core && mod !== TS && mod !== TI && mod !== Threads
+end
+
 # Operations for which the coefficient of the current order suffices.
 function arithmetic(f)
     return f isa Function && base_function(f) &&
@@ -57,6 +63,22 @@ end
 @inline complete_argument(j::Jet, k, n, needed, f::Union{typeof(+),typeof(-)}, a::Taylor1, b::Real) =
     apply(j, k, n, f, a, b)
 
+# A qualified name can appear as a call to getproperty on a module.
+# If the module is not yet defined, keep the reference and the name
+# to check the binding in the generated method.
+function reference(ir, v)
+    v isa Variable && haskey(ir, v) || return v
+    ex = ir[v].expr
+    ex isa GlobalRef && return ex
+    IRTools.isexpr(ex, :call) && length(ex.args) == 3 &&
+        ex.args[1] === GlobalRef(Base, :getproperty) && ex.args[3] isa QuoteNode &&
+        ex.args[3].value isa Symbol || return v
+    ref = reference(ir, ex.args[2])
+    mod = binding(ref)
+    mod isa Module && return GlobalRef(mod, ex.args[3].value)
+    return ismissing(mod) && ref isa GlobalRef ? (ref, ex.args[3].value) : v
+end
+
 """
     complete_arguments(ir)
 
@@ -65,36 +87,47 @@ operations and indexing. Keep all the functions using a given result
 so that a temporary shared by two calls is evaluated only once.
 """
 function complete_arguments(ir)
-    function helper(op)
-        op[1] isa GlobalRef || return false
-        f = binding(op[1])
-        return ismissing(f) ||
-            (f isa Function && !base_function(f) &&
-                !(parentmodule(f) in (Core, TS, TI, Threads)))
+    target = Union{GlobalRef,Tuple{GlobalRef,Symbol}}
+    function helper(ref)
+        ref isa target || return false
+        f = binding(ref)
+        return ismissing(f) || (f isa Function && external_function(f))
     end
-    pending = Tuple{Variable,GlobalRef,Int}[]
+    pending = Tuple{Variable,target,Int}[]
     for (_, st) in ir
         IRTools.isexpr(st.expr, :call) || continue
         op = st.expr.args
-        helper(op) || continue
+        ref = reference(ir, op[1])
+        helper(ref) || continue
         for arg in @view op[2:end]
-            arg isa Variable && push!(pending, (arg, op[1], length(op) - 1))
+            arg isa Variable && push!(pending, (arg, ref, length(op) - 1))
         end
     end
-    needed = Dict{Variable,Set{Tuple{GlobalRef,Int}}}()
+    needed = Dict{Variable,Set{Tuple{target,Int}}}()
     while !isempty(pending)
         v, caller, nargs = pop!(pending)
         haskey(ir, v) || continue
         ex = ir[v].expr
         IRTools.isexpr(ex, :call) || continue
         op = ex.args
-        f = binding(op[1])
+        ref = reference(ir, op[1])
+        f = binding(ref)
         if f === getindex && length(op) >= 2 && op[2] isa Variable
             push!(pending, (op[2], caller, nargs))
             continue
+        elseif f === getfield && length(op) == 3 && op[3] === 1 &&
+                op[2] isa Variable && haskey(ir, op[2])
+            # In s, c = sincos(t), the first field of indexed_iterate
+            # gives the value. Its second field holds the iteration state.
+            pair = ir[op[2]].expr
+            if IRTools.isexpr(pair, :call) && pair.args[1] === GlobalRef(Base, :indexed_iterate) &&
+                    length(pair.args) >= 2 && pair.args[2] isa Variable
+                push!(pending, (pair.args[2], caller, nargs))
+            end
+            continue
         end
-        arithmetic(f) || helper(op) || continue
-        calls = get!(Set{Tuple{GlobalRef,Int}}, needed, v)
+        arithmetic(f) || helper(ref) || continue
+        calls = get!(Set{Tuple{target,Int}}, needed, v)
         (caller, nargs) in calls && continue
         push!(calls, (caller, nargs))
         for arg in @view op[2:end]
@@ -163,7 +196,7 @@ function expansion_result(ir, types)
     result isa Variable && haskey(ir, result) || return
     ex = ir[result].expr
     IRTools.isexpr(ex, :call) || return
-    constructor = binding(ex.args[1])
+    constructor = binding(reference(ir, ex.args[1]))
     # Copying an array returned by identity or by an accessor would
     # separate it from the array used in the rest of the equations.
     coefficients = constructor === zero
@@ -241,10 +274,15 @@ function order_zero_call end
     # arguments require a method which accepts them independently of type.
     generic = length(args) == 2 || Tuple{first(args),Vararg{Any,length(args)-1}} <:
         ir.meta.method.sig
-    simple = all(ir) do (_, st)
+    simple = all(ir) do (v, st)
         ex = st.expr
+        ref = reference(ir, v)
+        if ref isa GlobalRef
+            f = binding(ref)
+            return f isa Module || arithmetic(f)
+        end
         IRTools.isexpr(ex, :call) || return false
-        f = binding(ex.args[1])
+        f = binding(reference(ir, ex.args[1]))
         return arithmetic(f) || f === Base.vect
     end
     result = expansion_result(ir, args)
@@ -253,17 +291,24 @@ function order_zero_call end
 end
 
 """
-    needs_complete(j, mod, name, nargs)
+    needs_complete(j, ref, nargs)
 
 Check for an explicit rule or a function of Taylor expansions that
 needs its arguments at all orders. A branch which is never taken need
 not have defined the function.
 """
-@inline function needs_complete(j::Jet{T,S}, mod, name, nargs) where {T,S}
-    isdefined(mod, name) || return false
+@inline function needs_complete(j::Jet{T,S}, ref, nargs) where {T,S}
+    if ref isa GlobalRef
+        mod, name = ref.mod, ref.name
+    else
+        parent, name = ref
+        isdefined(parent.mod, parent.name) || return false
+        mod = getfield(parent.mod, parent.name)
+    end
+    mod isa Module && isdefined(mod, name) || return false
     f = getfield(mod, name)
     needs_complete(f) && return true
-    f isa Function && base_function(f) && return false
+    f isa Function && !external_function(f) && return false
     # Only the type of the expansion enters the choice of method.
     return order_zero_call(f, ntuple(_ -> j.aux, Val(nargs))...).inputs ||
         (T !== S && order_zero_call(f, ntuple(_ -> j.time, Val(nargs))...).inputs)

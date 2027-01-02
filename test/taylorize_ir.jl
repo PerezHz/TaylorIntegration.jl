@@ -7,6 +7,7 @@ using TaylorIntegration.TaylorizeIR: @order_zero
 using Test
 
 const TI = TaylorIntegration
+const TS = TI.TaylorSeries
 
 # Compare the coefficients with those obtained without parsing the equations.
 # The last coefficient of each derivative is not computed by jetcoeffs!.
@@ -735,6 +736,10 @@ const cos_pi = cospi
     dx[2] = negate(2 * sin(t)) + scale(cos(t), x[2]) + a[2]
     # Call a function of Base.Math both directly and through a constant.
     dx[3] = sinpi(p * t) + cos_pi(p * t)
+    s, c = Base.sincospi(p * t)
+    dx[4] = s - c
+    sh, ch = TS.sinhcosh(p * t)
+    dx[5] = sh + ch
     return nothing
 end
 
@@ -746,6 +751,7 @@ end
 
 wrapped_slope(a) = time_slope(a)
 wave(t) = 2 * sin(t)
+qualified_wave(t) = Base.sinpi(frequency * t)
 
 @taylorize function waves!(dx, x, p, t)
     dx[1] = time_slope(2 * sin(t)) - x[1]
@@ -753,6 +759,11 @@ wave(t) = 2 * sin(t)
     dx[3] = time_slope(rotation(t)[1, 2]) + time_derivative(wave(t)) - x[3]
     dx[4] = time_slope(time_matrix(t)[1, 2]) - x[4]
     dx[5] = time_slope(sinpi(frequency * t)) - x[5]
+    dx[6] = time_slope(Base.sinpi(frequency * t)) - x[6]
+    # Only the second component needs all the coefficients at order zero.
+    s, c = sincospi(frequency * t)
+    dx[7] = s + time_slope(c) - x[7]
+    dx[8] = time_slope(qualified_wave(t)) - x[8]
     return nothing
 end
 
@@ -790,7 +801,7 @@ end
 
 @testset "Functions of the time evaluated at order zero" begin
     # Ordinary calls use only the current coefficient and do not allocate.
-    check_coefficients(driven!, [1.0, 2.0, 0.0], 0.35, 28; t0 = 0.25)
+    check_coefficients(driven!, [1.0, 2.0, 0.0, 0.0, 0.0], 0.35, 28; t0 = 0.25)
     args = TI.init_expansions(0.0, [0.0, 0.0], 8)
     rv = TI._allocate_jetcoeffs!(Val(forced!), args..., nothing)
     system = TI.init_expansions(0.0, zeros(3), 8)
@@ -838,7 +849,7 @@ end
     # conditions are complex numbers or Taylor polynomials.
     u = only(variables(JetSpace(order = 2, variables = [:u])))
     for q in (1.0, 1.0 + im, 1.0 + u, 1.0 + Taylor1(4))
-        x0 = fill(q, 5)
+        x0 = fill(q, 8)
         cache = TI.init_cache(TI.NonDenseOutput(), 0.0, x0, 10, 8, waves!)
         @test cache.parse_eqs === Val(true)
         @test cache.rv isa TI.TaylorizeIR.Jet

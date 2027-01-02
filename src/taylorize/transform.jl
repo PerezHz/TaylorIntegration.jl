@@ -387,7 +387,7 @@ end
             all_orders = false
             for (ref, nargs) in needed[v]
                 want = insert!(ir, v, Expr(:call, needs_complete, IRTools.self,
-                    QuoteNode(ref.mod), QuoteNode(ref.name), nargs))
+                    QuoteNode(ref), nargs))
                 all_orders = all_orders === false ? want :
                     insert!(ir, v, Expr(:call, |, all_orders, want))
             end
